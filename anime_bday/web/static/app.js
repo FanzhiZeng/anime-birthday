@@ -71,8 +71,9 @@ function renderRunDetail(m) {
   el("detailBirthday").textContent = `${m.birthday_mmdd} 生日快乐`;
   el("detailDate").textContent = `生成日期 ${m.date_str}`;
   el("detailEngine").textContent = `引擎: ${m.engine}`;
-  el("detailTitle").textContent = char.display_name || char.name_full || m.run_id;
-  el("detailSubtitle").textContent = [char.name_full, char.name_native, char.series_title ? `《${char.series_title}》` : ""]
+  el("detailTitle").textContent = char.display_name || char.name_zh || char.name_full || m.run_id;
+  const seriesLabel = char.series_zh || char.series_title || "";
+  el("detailSubtitle").textContent = [char.name_full, char.name_native, seriesLabel ? `《${seriesLabel}》` : ""]
     .filter(Boolean)
     .join(" · ");
   el("detailTheme").textContent = m.theme_summary_zh || "";
@@ -116,10 +117,10 @@ function renderRunDetail(m) {
 
   // Render character profile
   const metaPairs = [
-    ["中文/显示名", char.display_name],
+    ["中文名（大陆版）", char.name_zh || char.display_name],
     ["英文/罗马音", char.name_full],
     ["日文原名", char.name_native],
-    ["出处作品", char.series_title],
+    ["出处作品", char.series_zh ? `${char.series_zh} (${char.series_title})` : char.series_title],
     ["生日", m.birthday_mmdd],
     ["人气收藏", char.favourites ? `${char.favourites}` : "-"],
     ["数据来源", char.source],
@@ -178,17 +179,67 @@ async function loadRuns(autoSelectId = null) {
   }
 }
 
+function renderProgressCard(job) {
+  const card = el("liveProgressCard");
+  if (!job) {
+    card.classList.add("hidden");
+    return;
+  }
+  const prog = job.progress || {};
+  const pct = Math.max(0, Math.min(100, Number(prog.percent || 0)));
+  const stageMap = {
+    queued: "排队中",
+    fetching: "拉取寿星",
+    references: "采集参考图",
+    storyboard: "规划分镜",
+    generating: "并行生图中",
+    composing: "拼接九宫格",
+    completed: "已完成",
+    failed: "失败",
+  };
+  card.classList.remove("hidden");
+  card.classList.toggle("failed", job.status === "failed");
+
+  el("progressBadge").textContent = stageMap[prog.stage] || job.status;
+  const charLabel = prog.character_name ? `「${prog.character_name}」` : "";
+  const doneCnt = Number(prog.completed_panels || 0);
+  const totalCnt = Number(prog.total_panels || 9);
+  el("progressTitle").textContent =
+    job.status === "completed"
+      ? `${charLabel} 生贺九宫格生成完成！`
+      : job.status === "failed"
+      ? `${charLabel} 生成失败`
+      : `正在生成 ${charLabel} 九宫格（${doneCnt}/${totalCnt} 张）`;
+
+  el("progressPercent").textContent = `${pct}%`;
+  el("progressFill").style.width = `${pct}%`;
+  el("progressMsg").textContent = prog.message || job.error || "";
+
+  const states = prog.panel_states || {};
+  const dotsHtml = [];
+  for (let i = 1; i <= 9; i++) {
+    const st = states[String(i)] || "pending";
+    const icon = st === "done" ? "✓" : st === "failed" ? "✕" : String(i);
+    dotsHtml.push(`<span class="pdot ${st}" title="Panel #${i}: ${st}">${icon}</span>`);
+  }
+  el("progressPanels").innerHTML = dotsHtml.join("");
+}
+
 async function pollJobs() {
   try {
     const data = await fetchJson("/api/jobs");
     const jobs = data.jobs || [];
     const running = jobs.find((j) => j.status === "running");
     const banner = el("jobBanner");
+
     if (running) {
+      const prog = running.progress || {};
+      const pct = Number(prog.percent || 0);
       banner.classList.remove("hidden");
-      banner.textContent = `⏳ 后台正在生成生贺九宫格（任务 ${running.job_id}）...完成后将自动刷新`;
+      banner.textContent = `⏳ 生成中 ${pct}%（${prog.completed_panels || 0}/${prog.total_panels || 9} 张）`;
+      renderProgressCard(running);
       if (!state.pollingTimer) {
-        state.pollingTimer = setInterval(pollJobs, 2500);
+        state.pollingTimer = setInterval(pollJobs, 1200);
       }
     } else {
       if (state.pollingTimer) {
@@ -198,13 +249,19 @@ async function pollJobs() {
         if (latest && latest.status === "completed" && latest.run_id) {
           banner.classList.remove("hidden");
           banner.textContent = `✅ 生成完成：${latest.run_id}`;
+          renderProgressCard(latest);
           await loadRuns(latest.run_id);
-          setTimeout(() => banner.classList.add("hidden"), 6000);
+          setTimeout(() => {
+            banner.classList.add("hidden");
+            el("liveProgressCard").classList.add("hidden");
+          }, 8000);
         } else if (latest && latest.status === "failed") {
           banner.classList.remove("hidden");
-          banner.textContent = `❌ 任务失败：${latest.error}`;
+          banner.textContent = `❌ 任务失败`;
+          renderProgressCard(latest);
         } else {
           banner.classList.add("hidden");
+          el("liveProgressCard").classList.add("hidden");
         }
       }
     }
@@ -243,6 +300,7 @@ function setupEvents() {
       pick: Number(fd.get("pick") || 1),
       gender: fd.get("gender") || "female",
       engine: fd.get("engine") || "codex",
+      concurrency: Number(fd.get("concurrency") || 3),
       mock: fd.get("mock") === "on",
     };
     closeTrigger();

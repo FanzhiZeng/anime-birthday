@@ -146,7 +146,8 @@ def compose_nine_grids(
 
     mmdd = f"{character.birthday_month:02d}.{character.birthday_day:02d}"
     header_title = f"HAPPY BIRTHDAY · {character.display_name}"
-    series_part = f"《{character.series_title}》" if character.series_title else ""
+    series_display = character.series_zh or character.series_title
+    series_part = f"《{series_display}》" if series_display else ""
     header_sub = f"{mmdd} 生日的一天 · 九宫格生贺特别企划  {series_part}  ({date_str})"
 
     draw.text((outer_pad, outer_pad + 32), header_title, fill=(255, 250, 252), font=title_font)

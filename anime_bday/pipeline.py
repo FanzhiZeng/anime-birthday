@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from datetime import date, datetime
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from anime_bday.codex_runner import check_codex_auth, run_codex_core, run_direct_generation
+from anime_bday.codex_runner import ProgressCallback, check_codex_auth, run_codex_core, run_direct_generation
 from anime_bday.config import AppConfig, load_config
 from anime_bday.grid_composer import compose_nine_grids, create_download_bundle
 from anime_bday.models import CharacterInfo, RunManifest
@@ -15,6 +14,15 @@ from anime_bday.sources.anilist import AniListClient
 from anime_bday.sources.bangumi import enrich_with_bangumi
 from anime_bday.sources.mock_data import get_mock_birthday_characters
 from anime_bday.sources.references import collect_reference_images
+from anime_bday.sources.zh_name import resolve_mainland_zh_name
+
+
+def _emit(cb: ProgressCallback, **payload: Any) -> None:
+    if cb:
+        try:
+            cb(payload)
+        except Exception:
+            pass
 
 
 def parse_target_date(raw: Optional[str]) -> Tuple[date, bool]:
@@ -30,6 +38,14 @@ def parse_target_date(raw: Optional[str]) -> Tuple[date, bool]:
     return dt, (dt.month == today.month and dt.day == today.day)
 
 
+def localize_character_zh(character: CharacterInfo, cfg: AppConfig, mock: bool = False) -> CharacterInfo:
+    """Ensure Mainland China Simplified Chinese name via Bangumi + Wikidata + zh.wikipedia."""
+    if not mock and cfg.sources.enable_bangumi_enrichment:
+        character = enrich_with_bangumi(character)
+    character = resolve_mainland_zh_name(character, allow_network=not mock)
+    return character
+
+
 def fetch_candidates(
     cfg: AppConfig,
     target_dt: date,
@@ -37,12 +53,16 @@ def fetch_candidates(
     preferred_gender: Optional[str] = None,
     character_query: Optional[str] = None,
     mock: bool = False,
+    enrich_all_zh: bool = False,
 ) -> List[CharacterInfo]:
     if mock:
         chars = get_mock_birthday_characters(target_dt.month, target_dt.day)
         if character_query:
             q = character_query.lower()
-            matched = [c for c in chars if q in c.name_full.lower() or q in c.name_zh.lower() or q in c.name_native.lower()]
+            matched = [
+                c for c in chars
+                if q in c.name_full.lower() or q in c.name_zh.lower() or q in c.name_native.lower()
+            ]
             if matched:
                 return matched
         return chars
@@ -53,15 +73,19 @@ def fetch_candidates(
         index_pages=cfg.sources.anilist_index_pages,
     )
     if character_query:
-        return client.search_character(character_query, limit=cfg.pipeline.top_candidates)
+        chars = client.search_character(character_query, limit=cfg.pipeline.top_candidates)
+    else:
+        chars = client.get_birthday_characters(
+            month=target_dt.month,
+            day=target_dt.day,
+            preferred_gender=preferred_gender or cfg.pipeline.preferred_gender,
+            top_n=cfg.pipeline.top_candidates,
+            is_today=is_today,
+        )
 
-    return client.get_birthday_characters(
-        month=target_dt.month,
-        day=target_dt.day,
-        preferred_gender=preferred_gender or cfg.pipeline.preferred_gender,
-        top_n=cfg.pipeline.top_candidates,
-        is_today=is_today,
-    )
+    if enrich_all_zh:
+        chars = [localize_character_zh(c, cfg, mock=False) for c in chars]
+    return chars
 
 
 def run_pipeline(
@@ -74,12 +98,15 @@ def run_pipeline(
     mock: bool = False,
     fallback_to_direct: bool = True,
     resume: bool = True,
+    concurrency_override: Optional[int] = None,
+    progress_cb: ProgressCallback = None,
 ) -> RunManifest:
     cfg = cfg or load_config()
     target_dt, is_today = parse_target_date(target_date_str)
     date_str = target_dt.isoformat()
     mmdd = f"{target_dt.month:02d}-{target_dt.day:02d}"
 
+    _emit(progress_cb, stage="fetching", percent=5, message=f"正在获取 {mmdd} 的二次元寿星候选名单...")
     print(f"[1/5] 正在获取 {mmdd} 的二次元寿星候选名单...")
     candidates = fetch_candidates(
         cfg=cfg,
@@ -93,17 +120,24 @@ def run_pipeline(
         raise RuntimeError(f"未找到 {mmdd} 的角色数据，请检查网络或尝试 --sync-cache / --character 参数。")
 
     chosen_idx = max(0, min(len(candidates) - 1, pick_index - 1))
-    character = candidates[chosen_idx]
-    if not mock and cfg.sources.enable_bangumi_enrichment:
-        character = enrich_with_bangumi(character)
+    character = localize_character_zh(candidates[chosen_idx], cfg, mock=mock)
 
-    print(f"      已选定寿星: {character.display_name} ({character.name_full}) · 《{character.series_title}》 [人气 {character.favourites}]")
+    print(
+        f"      已选定寿星: {character.display_name} ({character.name_full}) · "
+        f"《{character.series_zh or character.series_title}》 [人气 {character.favourites}]"
+    )
+    _emit(
+        progress_cb,
+        stage="references",
+        percent=12,
+        character_name=character.display_name,
+        message=f"已选定寿星「{character.display_name}」，正在采集参考图...",
+    )
 
     run_id = f"{date_str}_{character.slug}"
     run_dir = cfg.data_path / "runs" / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    # Save candidate snapshot & character profile
     (run_dir / "candidates.json").write_text(
         json.dumps([c.to_dict() for c in candidates], ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -113,7 +147,7 @@ def run_pipeline(
         encoding="utf-8",
     )
 
-    print(f"[2/5] 正在采集参考图（官图 + Pixiv/Safebooru 热门图）...")
+    print("[2/5] 正在采集参考图（官图 + Pixiv/Safebooru 热门图）...")
     references = collect_reference_images(
         character=character,
         ref_dir=run_dir / "references",
@@ -127,12 +161,12 @@ def run_pipeline(
         engine = "direct"
 
     codex_log_path = ""
-    mode_tag = (
-        f"codex/{cfg.codex.image_mode}"
-        if engine == "codex"
-        else engine
+    mode_tag = f"codex/{cfg.codex.image_mode}" if engine == "codex" else engine
+    eff_conc = concurrency_override or cfg.codex.max_concurrency
+    print(
+        f"[3/5] 核心生成阶段（引擎: {mode_tag}{' [MOCK]' if mock else ''}，并发={eff_conc}）"
+        "— 规划「生日的一天」9宫格并并行生图..."
     )
-    print(f"[3/5] 核心生成阶段（引擎: {mode_tag}{' [MOCK]' if mock else ''}）— 规划「生日的一天」9宫格并生图...")
     if engine == "codex":
         theme_summary, panels, log_file = run_codex_core(
             run_dir=run_dir,
@@ -142,6 +176,8 @@ def run_pipeline(
             mock=mock,
             fallback_to_direct=fallback_to_direct,
             resume=resume,
+            progress_cb=progress_cb,
+            concurrency_override=eff_conc,
         )
         codex_log_path = str(log_file)
     else:
@@ -152,11 +188,22 @@ def run_pipeline(
             cfg=cfg,
             mock=mock,
             resume=resume,
+            progress_cb=progress_cb,
+            concurrency_override=eff_conc,
         )
 
     ok_count = sum(1 for p in panels if p.status in ("generated", "mock"))
     print(f"      分镜生图完成: {ok_count}/{len(panels)} 张成功。")
 
+    _emit(
+        progress_cb,
+        stage="composing",
+        percent=93,
+        character_name=character.display_name,
+        completed_panels=ok_count,
+        total_panels=len(panels),
+        message="正在合成 3×3 九宫格（纯净版 + 海报版）并打包 ZIP...",
+    )
     print("[4/5] 正在拼接 3×3 九宫格（纯净版 + 海报版）并打包 ZIP...")
     clean_path, poster_path = compose_nine_grids(
         run_dir=run_dir,
@@ -190,6 +237,15 @@ def run_pipeline(
     manifest.bundle_zip_path = str(bundle_path)
     manifest_path.write_text(json.dumps(manifest.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
 
+    _emit(
+        progress_cb,
+        stage="completed",
+        percent=100,
+        character_name=character.display_name,
+        completed_panels=ok_count,
+        total_panels=len(panels),
+        message=f"全部完成！已生成「{character.display_name}」九宫格与下载包。",
+    )
     print(f"[5/5] 全部完成！输出目录: {run_dir}")
     print(f"      - 纯净九宫格: {clean_path}")
     print(f"      - 海报九宫格: {poster_path}")
@@ -199,18 +255,19 @@ def run_pipeline(
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Anime Birthday 9-Grid Pipeline (AniList/Bangumi + Codex + GPT Image)"
+        description="Anime Birthday 9-Grid Pipeline (AniList/Bangumi + Codex Subscription + Parallel ImageGen)"
     )
     parser.add_argument("--date", default="today", help="目标日期: today / YYYY-MM-DD / MM-DD")
     parser.add_argument("--character", default=None, help="手动指定角色名（跳过今日生日自动筛选）")
     parser.add_argument("--pick", type=int, default=1, help="选择人气排第 N 的今日寿星（默认 1）")
     parser.add_argument("--gender", default=None, choices=["female", "male", "any"], help="角色性别筛选")
     parser.add_argument("--engine", default=None, choices=["codex", "direct"], help="执行引擎：codex 或 direct")
+    parser.add_argument("--concurrency", type=int, default=None, help="并行生图并发数（默认读取 config.yaml）")
     parser.add_argument("--no-fallback", action="store_true", help="严格要求 Codex 执行，不自动回退到 direct")
-    parser.add_argument("--no-resume", action="store_true", help="忽略已有分镜，强制全部重新生成（默认开启断点续跑以节省订阅额度）")
+    parser.add_argument("--no-resume", action="store_true", help="忽略已有分镜，强制全部重新生成")
     parser.add_argument("--mock", action="store_true", help="离线干跑模式（生成模拟九宫格，不消耗订阅/API 额度）")
     parser.add_argument("--check-auth", action="store_true", help="检查云服务器上的 Codex CLI 安装与 ChatGPT 订阅登录状态")
-    parser.add_argument("--list-today", action="store_true", help="仅列出今日（或指定日期）候选寿星，不生图")
+    parser.add_argument("--list-today", action="store_true", help="仅列出今日（或指定日期）候选寿星（含大陆中文名），不生图")
     parser.add_argument("--sync-cache", action="store_true", help="同步 AniList 热门角色生日索引到本地缓存")
     parser.add_argument("--config", default=None, help="自定义 config.yaml 路径")
 
@@ -241,6 +298,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             preferred_gender=args.gender,
             character_query=args.character,
             mock=args.mock,
+            enrich_all_zh=True,
         )
         print(json.dumps([c.to_dict() for c in chars], ensure_ascii=False, indent=2))
         return 0
@@ -255,6 +313,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         mock=args.mock,
         fallback_to_direct=not args.no_fallback,
         resume=not args.no_resume,
+        concurrency_override=args.concurrency,
     )
     return 0
 

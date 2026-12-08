@@ -53,7 +53,9 @@ class CodexSettings:
     unset_openai_api_key: bool = True
     model: str = ""
     sandbox: str = "workspace-write"
-    panel_cooldown_seconds: int = 8
+    max_concurrency: int = 3
+    stagger_seconds: float = 1.5
+    panel_cooldown_seconds: int = 2
     timeout_seconds: int = 420
     panel_retries: int = 1
 

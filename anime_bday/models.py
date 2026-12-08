@@ -19,6 +19,7 @@ class CharacterInfo:
     name_zh: str = ""
     series_title: str = ""
     series_native: str = ""
+    series_zh: str = ""
     birthday_month: int = 1
     birthday_day: int = 1
     gender: str = ""

@@ -23,7 +23,9 @@ codex:
   unset_openai_api_key: true
   model: ""
   sandbox: "workspace-write"
-  panel_cooldown_seconds: 8
+  max_concurrency: 3
+  stagger_seconds: 1.5
+  panel_cooldown_seconds: 2
   timeout_seconds: 420
   panel_retries: 1
 

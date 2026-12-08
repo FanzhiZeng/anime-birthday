@@ -40,8 +40,12 @@ codex:
   model: ""
   # Codex 沙箱权限：subscription 模式只需写入当前工作区（workspace-write）即可安全运行
   sandbox: "workspace-write"
-  # 每张图之间等待秒数（减轻 ChatGPT Plus 订阅滚动窗口限流压力）
-  panel_cooldown_seconds: 8
+  # 并行生图并发数（推荐 3~4；既大幅提速又不易触发 Plus 瞬时并发限流）
+  max_concurrency: 3
+  # 并行任务错峰启动间隔（秒）
+  stagger_seconds: 1.5
+  # 失败重试等待秒数
+  panel_cooldown_seconds: 2
   # 单次 Codex 调用超时（秒）
   timeout_seconds: 420
   # 单张分镜失败重试次数

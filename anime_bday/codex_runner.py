@@ -2,18 +2,24 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from PIL import Image
 
 from anime_bday.config import AppConfig
 from anime_bday.models import CharacterInfo, PanelSpec, ReferenceImage
+from anime_bday.sources.zh_name import is_clean_zh_cn, normalize_zh_cn
 from anime_bday.tools.gpt_image_tool import generate_gpt_image
+
+ProgressCallback = Optional[Callable[[Dict[str, Any]], None]]
 
 DEFAULT_NINE_SLOTS: List[Dict[str, str]] = [
     {
@@ -102,6 +108,14 @@ DEFAULT_NINE_SLOTS: List[Dict[str, str]] = [
 STORYBOARD_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
+        "character_name_zh_cn": {
+            "type": "string",
+            "description": "中国大陆官方/通用简体中文角色名（严禁繁体或港台译名）",
+        },
+        "series_title_zh_cn": {
+            "type": "string",
+            "description": "中国大陆官方/通用简体中文作品名",
+        },
         "theme_summary_zh": {"type": "string"},
         "panels": {
             "type": "array",
@@ -133,21 +147,43 @@ STORYBOARD_SCHEMA: Dict[str, Any] = {
             },
         },
     },
-    "required": ["theme_summary_zh", "panels"],
+    "required": ["character_name_zh_cn", "series_title_zh_cn", "theme_summary_zh", "panels"],
     "additionalProperties": False,
 }
 
 CODEX_SUMMARY_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
+        "character_name_zh_cn": {"type": "string"},
+        "series_title_zh_cn": {"type": "string"},
         "theme_summary_zh": {"type": "string"},
         "generated_count": {"type": "integer"},
         "failed_panels": {"type": "array", "items": {"type": "integer"}},
         "notes": {"type": "string"},
     },
-    "required": ["theme_summary_zh", "generated_count", "failed_panels", "notes"],
+    "required": [
+        "character_name_zh_cn",
+        "series_title_zh_cn",
+        "theme_summary_zh",
+        "generated_count",
+        "failed_panels",
+        "notes",
+    ],
     "additionalProperties": False,
 }
+
+_IMG_PATH_RE = re.compile(
+    r"(?:/[^\s\"'`<>|]+?\.(?:png|webp|jpg|jpeg)|[A-Za-z]:[\\/][^\s\"'`<>|]+?\.(?:png|webp|jpg|jpeg))",
+    re.IGNORECASE,
+)
+
+
+def _emit(cb: ProgressCallback, **payload: Any) -> None:
+    if cb:
+        try:
+            cb(payload)
+        except Exception:
+            pass
 
 
 def _resolve_codex_binary(codex_bin: str) -> Optional[str]:
@@ -166,7 +202,6 @@ def _resolve_codex_binary(codex_bin: str) -> Optional[str]:
         ]
         nvm_root = Path.home() / ".nvm" / "versions" / "node"
         if nvm_root.exists():
-            # Prefer highest node version
             for node_dir in sorted(nvm_root.iterdir(), reverse=True):
                 cand = node_dir / "bin" / "codex"
                 if cand.is_file():
@@ -203,6 +238,7 @@ def check_codex_auth(cfg: AppConfig) -> Dict[str, Any]:
         "resolved_path": resolved or "",
         "image_mode": cfg.codex.image_mode,
         "strategy": cfg.codex.strategy,
+        "max_concurrency": cfg.codex.max_concurrency,
         "unset_openai_api_key": cfg.codex.unset_openai_api_key,
         "auth_file_exists": auth_file.exists(),
         "logged_in": False,
@@ -290,7 +326,7 @@ def _is_valid_image(path: Path) -> bool:
 
 
 def _snapshot_candidate_images(run_dir: Path) -> Set[Path]:
-    """Snapshot existing generated images in ~/.codex/generated_images and run_dir before a Codex turn."""
+    """Snapshot existing generated images in ~/.codex/generated_images and run_dir."""
     found: Set[Path] = set()
     search_roots = [
         Path.home() / ".codex" / "generated_images",
@@ -306,25 +342,85 @@ def _snapshot_candidate_images(run_dir: Path) -> Set[Path]:
     return found
 
 
-def _harvest_new_image(run_dir: Path, before: Set[Path], dest_path: Path) -> bool:
+def _extract_image_paths_from_output(stdout_text: str, ref_set: Set[Path]) -> List[Path]:
     """
-    If Codex's $imagegen saved the image into ~/.codex/generated_images/ or another file in run_dir
-    instead of directly at dest_path, locate the newest newly-created valid image and convert it to dest_path.
+    Race-free extraction: inspect this worker's own Codex JSONL stdout for generated image paths
+    (e.g. ~/.codex/generated_images/<thread>/<file>.png) while excluding input reference images.
+    """
+    candidates: List[Path] = []
+    seen: Set[Path] = set()
+    for match in _IMG_PATH_RE.findall(stdout_text or ""):
+        cleaned = match.rstrip(".,;:)]}")
+        p = Path(cleaned)
+        try:
+            rp = p.resolve()
+        except Exception:
+            continue
+        if rp in seen or rp in ref_set or "references" in rp.parts:
+            continue
+        seen.add(rp)
+        if _is_valid_image(rp):
+            candidates.append(rp)
+    return candidates
+
+
+def _harvest_new_image(
+    run_dir: Path,
+    before: Set[Path],
+    dest_path: Path,
+    stdout_text: str = "",
+    ref_paths: Optional[List[Path]] = None,
+    claimed_paths: Optional[Set[Path]] = None,
+    claim_lock: Optional[threading.Lock] = None,
+) -> bool:
+    """
+    Recover generated image for `dest_path` safely even under parallel execution:
+      1) Direct file at `dest_path`
+      2) Image path explicitly emitted in THIS subprocess's Codex JSONL stdout (100% race-free!)
+      3) Fallback directory diff guarded by `claim_lock` + `claimed_paths`
     """
     if _is_valid_image(dest_path):
         return True
+
+    ref_set = {p.resolve() for p in (ref_paths or []) if p.exists()}
+
+    def _try_claim_and_save(cands: List[Path]) -> bool:
+        for cand in cands:
+            rc = cand.resolve()
+            if claimed_paths is not None and claim_lock is not None:
+                with claim_lock:
+                    if rc in claimed_paths:
+                        continue
+                    claimed_paths.add(rc)
+            try:
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                with Image.open(rc) as img:
+                    img.convert("RGB").save(dest_path, format="PNG")
+                if _is_valid_image(dest_path):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    # Priority 1: Race-free paths emitted in this subprocess's own stdout (prefer generated_images)
+    from_stdout = _extract_image_paths_from_output(stdout_text, ref_set)
+    if from_stdout:
+        from_stdout.sort(
+            key=lambda p: ("generated_images" in p.parts, p.stat().st_mtime),
+            reverse=True,
+        )
+        if _try_claim_and_save(from_stdout):
+            return True
+
+    # Priority 2: Newly created file on disk not yet claimed by another worker
     after = _snapshot_candidate_images(run_dir)
-    created = [p for p in (after - before) if p.exists() and _is_valid_image(p)]
-    if not created:
-        return False
-    newest = max(created, key=lambda p: p.stat().st_mtime)
-    try:
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        with Image.open(newest) as img:
-            img.convert("RGB").save(dest_path, format="PNG")
-        return _is_valid_image(dest_path)
-    except Exception:
-        return False
+    created = [p for p in (after - before) if p.exists() and p not in ref_set and _is_valid_image(p)]
+    if created:
+        created.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        if _try_claim_and_save(created):
+            return True
+
+    return False
 
 
 def _run_codex_exec(
@@ -354,7 +450,7 @@ def _run_codex_exec(
         cmd.extend(["--output-schema", str(schema_path)])
     if output_last_msg is not None:
         cmd.extend(["-o", str(output_last_msg)])
-    cmd.append("-")  # Feed prompt safely over stdin
+    cmd.append("-")
 
     return subprocess.run(
         cmd,
@@ -368,29 +464,50 @@ def _run_codex_exec(
     )
 
 
+def _apply_codex_zh_cn_names(character: CharacterInfo, run_dir: Path, raw_json: Dict[str, Any]) -> None:
+    """Apply Codex's Mainland China Simplified Chinese localization back to character_profile.json."""
+    zh_char = normalize_zh_cn(str(raw_json.get("character_name_zh_cn") or ""))
+    zh_series = normalize_zh_cn(str(raw_json.get("series_title_zh_cn") or ""))
+    changed = False
+    if is_clean_zh_cn(zh_char) and (not is_clean_zh_cn(character.name_zh) or character.name_zh != zh_char):
+        character.name_zh = zh_char
+        changed = True
+    if is_clean_zh_cn(zh_series) and not character.series_zh:
+        character.series_zh = zh_series
+        changed = True
+    if changed:
+        (run_dir / "character_profile.json").write_text(
+            json.dumps(character.to_dict(), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+
 def _plan_storyboard_with_codex(
     resolved_bin: str,
     run_dir: Path,
     character: CharacterInfo,
     ref_paths: List[Path],
     cfg: AppConfig,
-    log_handle: Any,
+    log_path: Path,
+    log_lock: threading.Lock,
 ) -> Tuple[str, List[PanelSpec]]:
-    """Ask Codex (subscription quota) to plan a lore-accurate 9-panel storyboard JSON."""
+    """Ask Codex (subscription quota) to plan a lore-accurate 9-panel storyboard + Mainland China zh-CN name."""
     storyboard_path = run_dir / "storyboard.json"
     schema_path = run_dir / "storyboard_schema.json"
     schema_path.write_text(json.dumps(STORYBOARD_SCHEMA, ensure_ascii=False, indent=2), encoding="utf-8")
 
     prompt = f"""Read `{(run_dir / "character_profile.json").as_posix()}` and inspect the attached reference image(s).
 Do NOT generate images yet. Your task is ONLY to plan a lore-accurate, visually cohesive 9-panel storyboard titled
-"角色生日的一天" (A Day in Her Birthday) for {character.display_name} ({character.name_full} / {character.name_native})
+"角色生日的一天" (A Day in Her Birthday) for {character.name_full} ({character.name_native})
 from {character.series_title or 'her anime series'} (Birthday: {character.birthday_month:02d}-{character.birthday_day:02d}).
 
 Requirements:
-1. Create exactly 9 chronological panels (`index`: 1..9) spanning morning (`07:30`) to late night (`23:00`).
-2. Customize every scene, food, prop, location, and outfit to authentically match this character's world, personality, and iconic visual traits from the attached reference images.
-3. Each panel's `prompt` must be a rich, detailed English anime illustration prompt (1:1 square, unified high-craft Japanese anime cel-shaded style, exact facial/hair/eye consistency with the reference images, SFW, no watermarks, no speech bubbles, no border frames).
-4. Return ONLY valid JSON matching the provided output schema.
+1. `character_name_zh_cn`: MUST be the official/widely-accepted **Mainland China Simplified Chinese (中国大陆简体)** name for this character (e.g., 芙莉莲 not 芙莉蓮, 蕾姆 not 雷姆, 牧濑红莉栖 not 牧瀨紅莉栖). Never leave empty and never use Romaji/Kana.
+2. `series_title_zh_cn`: MUST be the official/widely-accepted **Mainland China Simplified Chinese** title of her anime/game series.
+3. Create exactly 9 chronological panels (`index`: 1..9) spanning morning (`07:30`) to late night (`23:00`).
+4. Customize every scene, food, prop, location, and outfit to authentically match this character's world, personality, and iconic visual traits from the attached reference images.
+5. Each panel's `prompt` must be a rich, detailed English anime illustration prompt (1:1 square, unified high-craft Japanese anime cel-shaded style, exact facial/hair/eye consistency with the reference images, SFW, no watermarks, no speech bubbles, no border frames).
+6. Return ONLY valid JSON matching the provided output schema.
 """
     proc = _run_codex_exec(
         resolved_bin=resolved_bin,
@@ -400,13 +517,16 @@ Requirements:
         schema_path=schema_path,
         output_last_msg=storyboard_path,
     )
-    log_handle.write(f"=== [storyboard_plan] exit={proc.returncode} ===\n{proc.stdout}\n")
-    if proc.stderr:
-        log_handle.write(f"[stderr]\n{proc.stderr}\n")
+    with log_lock:
+        with log_path.open("a", encoding="utf-8") as lf:
+            lf.write(f"=== [storyboard_plan] exit={proc.returncode} ===\n{proc.stdout}\n")
+            if proc.stderr:
+                lf.write(f"[stderr]\n{proc.stderr}\n")
 
     if storyboard_path.exists():
         try:
             raw = json.loads(storyboard_path.read_text(encoding="utf-8"))
+            _apply_codex_zh_cn_names(character, run_dir, raw)
             panels = [PanelSpec.from_dict(p) for p in raw.get("panels", [])]
             if len(panels) == 9:
                 return raw.get("theme_summary_zh", ""), sorted(panels, key=lambda p: p.index)
@@ -416,7 +536,12 @@ Requirements:
     theme_summary, panels = build_default_storyboard(character)
     storyboard_path.write_text(
         json.dumps(
-            {"theme_summary_zh": theme_summary, "panels": [p.to_dict() for p in panels]},
+            {
+                "character_name_zh_cn": character.display_name,
+                "series_title_zh_cn": character.series_zh or character.series_title,
+                "theme_summary_zh": theme_summary,
+                "panels": [p.to_dict() for p in panels],
+            },
             ensure_ascii=False,
             indent=2,
         ),
@@ -432,7 +557,10 @@ def _generate_one_panel_subscription(
     panel: PanelSpec,
     ref_paths: List[Path],
     cfg: AppConfig,
-    log_handle: Any,
+    log_path: Path,
+    log_lock: threading.Lock,
+    claimed_paths: Set[Path],
+    claim_lock: threading.Lock,
 ) -> Tuple[bool, str]:
     """Generate a single panel via Codex built-in `$imagegen` (ChatGPT subscription quota)."""
     out_path = run_dir / "panels" / f"panel_{panel.index:02d}.png"
@@ -464,131 +592,91 @@ After saving `{out_path.as_posix()}`, confirm the file exists and reply briefly 
                 prompt=prompt,
                 image_refs=ref_paths,
             )
-            log_handle.write(f"=== [panel_{panel.index:02d} attempt={attempt}] exit={proc.returncode} ===\n")
-            log_handle.write((proc.stdout or "") + "\n")
-            if proc.stderr:
-                log_handle.write(f"[stderr]\n{proc.stderr}\n")
+            with log_lock:
+                with log_path.open("a", encoding="utf-8") as lf:
+                    lf.write(f"=== [panel_{panel.index:02d} attempt={attempt}] exit={proc.returncode} ===\n")
+                    lf.write((proc.stdout or "") + "\n")
+                    if proc.stderr:
+                        lf.write(f"[stderr]\n{proc.stderr}\n")
 
-            if _harvest_new_image(run_dir, before, out_path):
+            if _harvest_new_image(
+                run_dir=run_dir,
+                before=before,
+                dest_path=out_path,
+                stdout_text=proc.stdout or "",
+                ref_paths=ref_paths,
+                claimed_paths=claimed_paths,
+                claim_lock=claim_lock,
+            ):
                 return True, ""
             last_err = f"Codex exited with code {proc.returncode} but did not produce {out_path.name}"
         except Exception as exc:
             last_err = str(exc)
-            log_handle.write(f"=== [panel_{panel.index:02d} attempt={attempt}] exception: {exc} ===\n")
+            with log_lock:
+                with log_path.open("a", encoding="utf-8") as lf:
+                    lf.write(f"=== [panel_{panel.index:02d} attempt={attempt}] exception: {exc} ===\n")
 
         if attempt < attempts:
-            time.sleep(max(3, cfg.codex.panel_cooldown_seconds))
+            time.sleep(max(2, cfg.codex.panel_cooldown_seconds))
 
     return False, last_err
 
 
-def _run_codex_single_session_subscription(
-    resolved_bin: str,
-    run_dir: Path,
+def _save_storyboard_locked(
+    storyboard_path: Path,
     character: CharacterInfo,
-    ref_paths: List[Path],
-    cfg: AppConfig,
-    log_handle: Any,
-) -> Tuple[str, List[PanelSpec]]:
-    """Run one cohesive Codex session to plan storyboard + call `$imagegen` for all 9 panels."""
-    schema_path = run_dir / "codex_output_schema.json"
-    report_path = run_dir / "codex_final_report.json"
-    schema_path.write_text(json.dumps(CODEX_SUMMARY_SCHEMA, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    prompt = f"""$imagegen
-You are the core creative agent of the Anime Birthday 9-Grid Pipeline running on the user's ChatGPT subscription.
-
-## Workspace
-- Character profile: `{(run_dir / "character_profile.json").as_posix()}`
-- Storyboard output: `{(run_dir / "storyboard.json").as_posix()}`
-- Panels output directory: `{(run_dir / "panels").as_posix()}` (`panel_01.png` .. `panel_09.png`)
-
-## Mission
-1. Read `{(run_dir / "character_profile.json").as_posix()}` and study the attached reference image(s).
-2. Design a cohesive 9-panel storyboard titled "角色生日的一天" (A Day in Her Birthday) for {character.display_name} ({character.name_full}) spanning `07:30` to `23:00`, and save it to `{(run_dir / "storyboard.json").as_posix()}`.
-3. For ALL 9 panels (1 through 9), use your **built-in `$imagegen` / `image_gen` tool** (ChatGPT subscription quota — NEVER call external APIs and NEVER draw placeholder images with code) to generate 1:1 square high-craft Japanese anime illustrations preserving the character's exact look from the reference images.
-4. Save/copy each generated image to `{(run_dir / "panels").as_posix()}/panel_01.png` through `panel_09.png`.
-5. Verify all 9 PNG files exist and return the summary JSON matching the output schema.
-"""
-    proc = _run_codex_exec(
-        resolved_bin=resolved_bin,
-        cfg=cfg,
-        prompt=prompt,
-        image_refs=ref_paths,
-        schema_path=schema_path,
-        output_last_msg=report_path,
-    )
-    log_handle.write(f"=== [single_session_subscription] exit={proc.returncode} ===\n{proc.stdout}\n")
-    if proc.stderr:
-        log_handle.write(f"[stderr]\n{proc.stderr}\n")
-
-    storyboard_path = run_dir / "storyboard.json"
-    if storyboard_path.exists():
-        try:
-            raw = json.loads(storyboard_path.read_text(encoding="utf-8"))
-            theme_summary = raw.get("theme_summary_zh", "")
-            panels = [PanelSpec.from_dict(p) for p in raw.get("panels", [])]
-            if len(panels) == 9:
-                return theme_summary, sorted(panels, key=lambda p: p.index)
-        except Exception:
-            pass
-    return build_default_storyboard(character)
+    theme_summary: str,
+    panels: List[PanelSpec],
+    lock: threading.Lock,
+) -> None:
+    with lock:
+        storyboard_path.write_text(
+            json.dumps(
+                {
+                    "character_name_zh_cn": character.display_name,
+                    "series_title_zh_cn": character.series_zh or character.series_title,
+                    "theme_summary_zh": theme_summary,
+                    "panels": [p.to_dict() for p in sorted(panels, key=lambda x: x.index)],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
 
 
-def _run_codex_api_tool_mode(
-    resolved_bin: str,
-    run_dir: Path,
-    character: CharacterInfo,
-    references: List[ReferenceImage],
-    cfg: AppConfig,
-    mock: bool,
-    log_handle: Any,
-) -> Tuple[str, List[PanelSpec]]:
-    """Optional legacy mode where Codex invokes local gpt_image_tool.py using OPENAI_API_KEY."""
-    python_exe = sys.executable
-    ref_args_example = " ".join(
-        f'--ref "{Path(r.local_path).as_posix()}"'
-        for r in references[: cfg.gpt_image.max_refs_per_call]
-    )
-    mock_note = (
-        'MOCK_MODE: pass `--mock --panel-index <1..9> --time "<HH:MM>" --title "<title_zh>" --character "<display_name>"`.'
-        if mock
-        else "API_TOOL_MODE: Do NOT pass `--mock`. Call gpt_image_tool for all 9 panels."
-    )
-    schema_path = run_dir / "codex_output_schema.json"
-    report_path = run_dir / "codex_final_report.json"
-    schema_path.write_text(json.dumps(CODEX_SUMMARY_SCHEMA, ensure_ascii=False, indent=2), encoding="utf-8")
+def _run_parallel_panels(
+    panels: List[PanelSpec],
+    worker_fn: Callable[[PanelSpec], Tuple[bool, str, str]],
+    max_workers: int,
+    stagger_seconds: float,
+    on_panel_update: Callable[[int, str, str], None],
+) -> None:
+    """Execute panel generation concurrently with clean staggered starts and progress updates."""
+    workers = max(1, min(len(panels), max_workers))
+    if workers == 1:
+        for panel in panels:
+            on_panel_update(panel.index, "running", "")
+            ok, img_path, err = worker_fn(panel)
+            on_panel_update(panel.index, "done" if ok else "failed", err if not ok else img_path)
+        return
 
-    prompt = f"""API_TOOL_MODE
-Read `{(run_dir / "character_profile.json").as_posix()}`, design a 9-panel "角色生日的一天" storyboard and write `{(run_dir / "storyboard.json").as_posix()}`.
-{mock_note}
-For each panel 1..9, run:
-"{python_exe}" -m anime_bday.tools.gpt_image_tool --prompt "<prompt>" --output "{(run_dir / "panels").as_posix()}/panel_01.png" {ref_args_example} --model "{cfg.gpt_image.model}" --size "{cfg.gpt_image.size}" --quality "{cfg.gpt_image.quality}"
-Return JSON matching the output schema.
-"""
-    proc = _run_codex_exec(
-        resolved_bin=resolved_bin,
-        cfg=cfg,
-        prompt=prompt,
-        image_refs=[Path(r.local_path) for r in references[: cfg.gpt_image.max_refs_per_call]],
-        schema_path=schema_path,
-        output_last_msg=report_path,
-    )
-    log_handle.write(f"=== [api_tool_mode] exit={proc.returncode} ===\n{proc.stdout}\n")
-    if proc.stderr:
-        log_handle.write(f"[stderr]\n{proc.stderr}\n")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {}
+        for idx, panel in enumerate(panels):
+            if idx > 0 and stagger_seconds > 0:
+                time.sleep(stagger_seconds)
+            on_panel_update(panel.index, "running", "")
+            fut = pool.submit(worker_fn, panel)
+            future_map[fut] = panel
 
-    storyboard_path = run_dir / "storyboard.json"
-    if storyboard_path.exists():
-        try:
-            raw = json.loads(storyboard_path.read_text(encoding="utf-8"))
-            return raw.get("theme_summary_zh", ""), sorted(
-                [PanelSpec.from_dict(p) for p in raw.get("panels", [])],
-                key=lambda p: p.index,
-            )
-        except Exception:
-            pass
-    return build_default_storyboard(character)
+        for fut in as_completed(future_map):
+            panel = future_map[fut]
+            try:
+                ok, img_path, err = fut.result()
+                on_panel_update(panel.index, "done" if ok else "failed", err if not ok else img_path)
+            except Exception as exc:
+                on_panel_update(panel.index, "failed", str(exc))
 
 
 def run_direct_generation(
@@ -598,35 +686,62 @@ def run_direct_generation(
     cfg: AppConfig,
     mock: bool = False,
     resume: bool = True,
+    progress_cb: ProgressCallback = None,
+    concurrency_override: Optional[int] = None,
 ) -> Tuple[str, List[PanelSpec]]:
-    """Direct Python execution engine (used for --mock or explicit --engine direct)."""
+    """Parallel direct Python execution engine (used for --mock or explicit --engine direct)."""
     storyboard_path = run_dir / "storyboard.json"
     panels_dir = run_dir / "panels"
     panels_dir.mkdir(parents=True, exist_ok=True)
+    save_lock = threading.Lock()
 
     if storyboard_path.exists():
         raw = json.loads(storyboard_path.read_text(encoding="utf-8"))
+        _apply_codex_zh_cn_names(character, run_dir, raw)
         theme_summary = raw.get("theme_summary_zh", "")
-        panels = [PanelSpec.from_dict(p) for p in raw.get("panels", [])]
+        panels = sorted([PanelSpec.from_dict(p) for p in raw.get("panels", [])], key=lambda p: p.index)
     else:
         theme_summary, panels = build_default_storyboard(character)
-        storyboard_path.write_text(
-            json.dumps(
-                {"theme_summary_zh": theme_summary, "panels": [p.to_dict() for p in panels]},
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
+        _save_storyboard_locked(storyboard_path, character, theme_summary, panels, save_lock)
 
     ref_paths = [Path(r.local_path) for r in references[: cfg.gpt_image.max_refs_per_call]]
+    panel_states: Dict[int, str] = {}
+    todo_panels: List[PanelSpec] = []
+
     for panel in panels:
         out_path = panels_dir / f"panel_{panel.index:02d}.png"
         if resume and _is_valid_image(out_path):
             panel.image_path = str(out_path)
             panel.status = "mock" if mock else "generated"
             panel.error = ""
-            continue
+            panel_states[panel.index] = "done"
+        else:
+            panel_states[panel.index] = "pending"
+            todo_panels.append(panel)
+
+    state_lock = threading.Lock()
+    panel_by_idx = {p.index: p for p in panels}
+
+    def emit_progress(msg: str) -> None:
+        done_cnt = sum(1 for s in panel_states.values() if s == "done")
+        fail_cnt = sum(1 for s in panel_states.values() if s == "failed")
+        finished = done_cnt + fail_cnt
+        pct = 25 + int((finished / max(1, len(panels))) * 65)
+        _emit(
+            progress_cb,
+            stage="generating",
+            percent=min(90, pct),
+            message=msg,
+            completed_panels=done_cnt,
+            failed_panels=fail_cnt,
+            total_panels=len(panels),
+            panel_states={str(k): v for k, v in sorted(panel_states.items())},
+        )
+
+    emit_progress(f"准备并行生成 {len(todo_panels)} 张分镜（并发数 {concurrency_override or cfg.codex.max_concurrency}）...")
+
+    def _worker(panel: PanelSpec) -> Tuple[bool, str, str]:
+        out_path = panels_dir / f"panel_{panel.index:02d}.png"
         try:
             generate_gpt_image(
                 prompt=panel.prompt,
@@ -641,21 +756,40 @@ def run_direct_generation(
                 title=panel.title_zh,
                 character_name=character.display_name,
             )
-            panel.image_path = str(out_path)
-            panel.status = "mock" if mock else "generated"
-            panel.error = ""
+            return True, str(out_path), ""
         except Exception as exc:
-            panel.status = "failed"
-            panel.error = str(exc)
+            return False, "", str(exc)
 
-    storyboard_path.write_text(
-        json.dumps(
-            {"theme_summary_zh": theme_summary, "panels": [p.to_dict() for p in panels]},
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
+    def _on_update(idx: int, st: str, detail: str) -> None:
+        p = panel_by_idx[idx]
+        with state_lock:
+            panel_states[idx] = st
+            if st == "done":
+                p.image_path = detail
+                p.status = "mock" if mock else "generated"
+                p.error = ""
+                done_cnt = sum(1 for s in panel_states.values() if s == "done")
+                print(f"      ✓ Panel {idx:02d}/09 ({p.time_label} {p.title_zh}) 完成 [{done_cnt}/9]")
+                emit_progress(f"已完成 {done_cnt}/9 张：{p.time_label} {p.title_zh}")
+            elif st == "failed":
+                p.status = "failed"
+                p.error = detail
+                print(f"      ✗ Panel {idx:02d}/09 ({p.time_label} {p.title_zh}) 失败: {detail}")
+                emit_progress(f"Panel {idx:02d} 失败，继续其余分镜...")
+            else:
+                emit_progress(f"正在并行绘制 Panel {idx:02d} ({p.title_zh})...")
+        if st in ("done", "failed"):
+            _save_storyboard_locked(storyboard_path, character, theme_summary, panels, save_lock)
+
+    max_w = concurrency_override or cfg.codex.max_concurrency
+    _run_parallel_panels(
+        panels=todo_panels,
+        worker_fn=_worker,
+        max_workers=max_w,
+        stagger_seconds=0.05 if mock else cfg.codex.stagger_seconds,
+        on_panel_update=_on_update,
     )
+    _save_storyboard_locked(storyboard_path, character, theme_summary, panels, save_lock)
     return theme_summary, panels
 
 
@@ -667,25 +801,36 @@ def run_codex_core(
     mock: bool = False,
     fallback_to_direct: bool = True,
     resume: bool = True,
+    progress_cb: ProgressCallback = None,
+    concurrency_override: Optional[int] = None,
 ) -> Tuple[str, List[PanelSpec], Path]:
     """
-    Core Codex orchestrator supporting:
-      1) `codex.image_mode == "subscription"` (DEFAULT):
-         Uses ChatGPT Plus/Pro subscription quota via Codex's native `$imagegen` tool + `-i` reference images.
-         Zero OPENAI_API_KEY required. Supports checkpoint `--resume` so partial runs never waste quota.
-      2) `codex.image_mode == "api_tool"`:
-         Codex invokes local `gpt_image_tool.py` using OPENAI_API_KEY.
+    Core Codex orchestrator with parallel panel generation & real-time progress hooks.
+    Default mode (`codex.image_mode == "subscription"`) uses ChatGPT Plus/Pro subscription quota
+    via Codex's built-in `$imagegen` + `-i` reference images (zero OPENAI_API_KEY needed).
     """
     log_path = run_dir / "codex_events.log"
     panels_dir = run_dir / "panels"
     panels_dir.mkdir(parents=True, exist_ok=True)
     storyboard_path = run_dir / "storyboard.json"
     ref_paths = [Path(r.local_path) for r in references[: cfg.gpt_image.max_refs_per_call]]
+    max_workers = max(1, int(concurrency_override or cfg.codex.max_concurrency))
 
-    # In --mock mode, never hit real ChatGPT subscription quota — use local synthetic cards directly
     if mock:
-        log_path.write_text("MOCK mode active: bypassing Codex CLI to avoid consuming ChatGPT subscription quota.\n", encoding="utf-8")
-        theme_summary, panels = run_direct_generation(run_dir, character, references, cfg, mock=True, resume=resume)
+        log_path.write_text(
+            "MOCK mode active: bypassing Codex CLI to avoid consuming ChatGPT subscription quota.\n",
+            encoding="utf-8",
+        )
+        theme_summary, panels = run_direct_generation(
+            run_dir=run_dir,
+            character=character,
+            references=references,
+            cfg=cfg,
+            mock=True,
+            resume=resume,
+            progress_cb=progress_cb,
+            concurrency_override=max_workers,
+        )
         return theme_summary, panels, log_path
 
     codex_bin = cfg.codex_binary
@@ -696,109 +841,146 @@ def run_codex_core(
             "随后运行 `codex login --device-auth` 登录你的 ChatGPT 订阅账号。"
         )
         log_path.write_text(msg + "\n", encoding="utf-8")
-        # In subscription mode, NEVER silently fall back to paid OpenAI API!
         if cfg.codex.image_mode == "api_tool" and fallback_to_direct:
-            theme_summary, panels = run_direct_generation(run_dir, character, references, cfg, mock=False, resume=resume)
+            theme_summary, panels = run_direct_generation(
+                run_dir, character, references, cfg, mock=False, resume=resume,
+                progress_cb=progress_cb, concurrency_override=max_workers,
+            )
             return theme_summary, panels, log_path
         raise RuntimeError(msg)
 
-    with log_path.open("a", encoding="utf-8") as log_f:
-        if cfg.codex.image_mode == "subscription":
-            # Verify subscription login before burning time
-            auth = check_codex_auth(cfg)
-            if not auth["logged_in"]:
-                err = f"Codex 尚未登录 ChatGPT 订阅账号：{auth['detail']}。{auth['hint']}"
-                log_f.write(err + "\n")
-                raise RuntimeError(err)
+    log_lock = threading.Lock()
+    save_lock = threading.Lock()
+    claim_lock = threading.Lock()
+    claimed_paths: Set[Path] = set()
 
-            if cfg.codex.strategy == "single_session" and not (resume and storyboard_path.exists()):
-                print("      [Codex 订阅模式 / single_session] 正在规划分镜并调用内置 $imagegen 生成 9 张生贺图...")
-                theme_summary, panels = _run_codex_single_session_subscription(
-                    resolved_bin, run_dir, character, ref_paths, cfg, log_f
-                )
-            else:
-                if resume and storyboard_path.exists():
-                    raw = json.loads(storyboard_path.read_text(encoding="utf-8"))
-                    theme_summary = raw.get("theme_summary_zh", "")
-                    panels = sorted([PanelSpec.from_dict(p) for p in raw.get("panels", [])], key=lambda p: p.index)
-                    print("      [Codex 订阅模式 / 断点续跑] 复用已有 storyboard.json，仅补齐缺失分镜...")
-                else:
-                    print("      [Codex 订阅模式 / Step A] 正在根据角色档案与参考图规划 9 宫格分镜...")
-                    theme_summary, panels = _plan_storyboard_with_codex(
-                        resolved_bin, run_dir, character, ref_paths, cfg, log_f
-                    )
+    if cfg.codex.image_mode == "subscription":
+        auth = check_codex_auth(cfg)
+        if not auth["logged_in"]:
+            err = f"Codex 尚未登录 ChatGPT 订阅账号：{auth['detail']}。{auth['hint']}"
+            log_path.write_text(err + "\n", encoding="utf-8")
+            raise RuntimeError(err)
 
-            # Ensure all 9 panels exist via Codex built-in $imagegen (also heals any missing panels from single_session)
-            for idx, panel in enumerate(panels):
-                out_path = panels_dir / f"panel_{panel.index:02d}.png"
-                if resume and _is_valid_image(out_path):
-                    panel.image_path = str(out_path)
-                    panel.status = "generated"
-                    panel.error = ""
-                    print(f"      - Panel {panel.index:02d}/09 ({panel.time_label} {panel.title_zh}): 已存在，跳过")
-                    continue
-
-                print(f"      - Panel {panel.index:02d}/09 ({panel.time_label} {panel.title_zh}): 正在调用 Codex $imagegen...")
-                ok, err_msg = _generate_one_panel_subscription(
-                    resolved_bin, run_dir, character, panel, ref_paths, cfg, log_f
-                )
-                if ok:
-                    panel.image_path = str(out_path)
-                    panel.status = "generated"
-                    panel.error = ""
-                else:
-                    panel.status = "failed"
-                    panel.error = err_msg
-
-                # Save incremental checkpoint after every panel
-                storyboard_path.write_text(
-                    json.dumps(
-                        {"theme_summary_zh": theme_summary, "panels": [p.to_dict() for p in panels]},
-                        ensure_ascii=False,
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
-                if idx < len(panels) - 1 and cfg.codex.panel_cooldown_seconds > 0:
-                    time.sleep(cfg.codex.panel_cooldown_seconds)
+        # Step A: Plan storyboard + guarantee Mainland China zh-CN name
+        if resume and storyboard_path.exists():
+            raw = json.loads(storyboard_path.read_text(encoding="utf-8"))
+            _apply_codex_zh_cn_names(character, run_dir, raw)
+            theme_summary = raw.get("theme_summary_zh", "")
+            panels = sorted([PanelSpec.from_dict(p) for p in raw.get("panels", [])], key=lambda p: p.index)
+            print("      [Codex 订阅模式 / 断点续跑] 复用已有 storyboard.json，并行补齐缺失分镜...")
         else:
-            # Explicit api_tool mode
-            theme_summary, panels = _run_codex_api_tool_mode(
-                resolved_bin, run_dir, character, references, cfg, mock=False, log_handle=log_f
+            _emit(
+                progress_cb,
+                stage="storyboard",
+                percent=20,
+                message=f"Codex 正在为「{character.display_name}」规划 9 宫格分镜与大陆中文译名...",
+                character_name=character.display_name,
             )
-            for panel in panels:
-                out_path = panels_dir / f"panel_{panel.index:02d}.png"
-                if _is_valid_image(out_path):
-                    panel.image_path = str(out_path)
-                    panel.status = "generated"
-                    panel.error = ""
-                elif fallback_to_direct:
-                    try:
-                        generate_gpt_image(
-                            prompt=panel.prompt,
-                            output_path=out_path,
-                            ref_paths=ref_paths,
-                            model=cfg.gpt_image.model,
-                            size=cfg.gpt_image.size,
-                            quality=cfg.gpt_image.quality,
-                            mock=False,
-                        )
-                        panel.image_path = str(out_path)
-                        panel.status = "generated"
-                        panel.error = ""
-                    except Exception as exc:
-                        panel.status = "failed"
-                        panel.error = str(exc)
-                else:
-                    panel.status = "failed"
-                    panel.error = "Panel missing after Codex api_tool execution"
+            print("      [Codex 订阅模式 / Step A] 正在规划 9 宫格分镜并核对大陆版中文名...")
+            theme_summary, panels = _plan_storyboard_with_codex(
+                resolved_bin, run_dir, character, ref_paths, cfg, log_path, log_lock
+            )
+            print(f"      角色中文名确认: {character.display_name}" + (f" · 《{character.series_zh}》" if character.series_zh else ""))
 
-    storyboard_path.write_text(
-        json.dumps(
-            {"theme_summary_zh": theme_summary, "panels": [p.to_dict() for p in panels]},
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
+        # Step B: Parallel `$imagegen` generation across missing panels
+        panel_states: Dict[int, str] = {}
+        todo_panels: List[PanelSpec] = []
+        for panel in panels:
+            out_path = panels_dir / f"panel_{panel.index:02d}.png"
+            if resume and _is_valid_image(out_path):
+                panel.image_path = str(out_path)
+                panel.status = "generated"
+                panel.error = ""
+                panel_states[panel.index] = "done"
+                print(f"      - Panel {panel.index:02d}/09 ({panel.time_label} {panel.title_zh}): 已存在，跳过")
+            else:
+                panel_states[panel.index] = "pending"
+                todo_panels.append(panel)
+
+        panel_by_idx = {p.index: p for p in panels}
+        state_lock = threading.Lock()
+
+        def emit_progress(msg: str) -> None:
+            done_cnt = sum(1 for s in panel_states.values() if s == "done")
+            fail_cnt = sum(1 for s in panel_states.values() if s == "failed")
+            finished = done_cnt + fail_cnt
+            pct = 25 + int((finished / max(1, len(panels))) * 65)
+            _emit(
+                progress_cb,
+                stage="generating",
+                percent=min(90, pct),
+                message=msg,
+                character_name=character.display_name,
+                completed_panels=done_cnt,
+                failed_panels=fail_cnt,
+                total_panels=len(panels),
+                panel_states={str(k): v for k, v in sorted(panel_states.items())},
+            )
+
+        print(f"      [Codex 订阅模式 / Step B] 启动并行生图：待生成 {len(todo_panels)} 张，并发度={max_workers}...")
+        emit_progress(f"并行调用 Codex $imagegen 中（并发 {max_workers}，共 {len(todo_panels)} 张待生成）...")
+
+        def _worker(panel: PanelSpec) -> Tuple[bool, str, str]:
+            out_path = panels_dir / f"panel_{panel.index:02d}.png"
+            ok, err_msg = _generate_one_panel_subscription(
+                resolved_bin=resolved_bin,
+                run_dir=run_dir,
+                character=character,
+                panel=panel,
+                ref_paths=ref_paths,
+                cfg=cfg,
+                log_path=log_path,
+                log_lock=log_lock,
+                claimed_paths=claimed_paths,
+                claim_lock=claim_lock,
+            )
+            return ok, str(out_path), err_msg
+
+        def _on_update(idx: int, st: str, detail: str) -> None:
+            p = panel_by_idx[idx]
+            with state_lock:
+                panel_states[idx] = st
+                if st == "done":
+                    p.image_path = detail
+                    p.status = "generated"
+                    p.error = ""
+                    done_cnt = sum(1 for s in panel_states.values() if s == "done")
+                    print(f"      ✓ Panel {idx:02d}/09 ({p.time_label} {p.title_zh}) 完成 [{done_cnt}/9]")
+                    emit_progress(f"已完成 {done_cnt}/9 张：{p.time_label} {p.title_zh}")
+                elif st == "failed":
+                    p.status = "failed"
+                    p.error = detail
+                    print(f"      ✗ Panel {idx:02d}/09 ({p.time_label} {p.title_zh}) 失败: {detail}")
+                    emit_progress(f"Panel {idx:02d} 失败，其余并行任务继续...")
+                else:
+                    print(f"      → Panel {idx:02d}/09 ({p.time_label} {p.title_zh}) 开始生成...")
+                    emit_progress(f"正在并行绘制 Panel {idx:02d} ({p.title_zh})...")
+            if st in ("done", "failed"):
+                _save_storyboard_locked(storyboard_path, character, theme_summary, panels, save_lock)
+
+        _run_parallel_panels(
+            panels=todo_panels,
+            worker_fn=_worker,
+            max_workers=max_workers,
+            stagger_seconds=cfg.codex.stagger_seconds,
+            on_panel_update=_on_update,
+        )
+        _save_storyboard_locked(storyboard_path, character, theme_summary, panels, save_lock)
+        return theme_summary, panels, log_path
+
+    # Explicit api_tool mode: plan with Codex, then run parallel gpt_image_tool
+    theme_summary, panels = _plan_storyboard_with_codex(
+        resolved_bin, run_dir, character, ref_paths, cfg, log_path, log_lock
+    )
+    _save_storyboard_locked(storyboard_path, character, theme_summary, panels, save_lock)
+    theme_summary, panels = run_direct_generation(
+        run_dir=run_dir,
+        character=character,
+        references=references,
+        cfg=cfg,
+        mock=False,
+        resume=resume,
+        progress_cb=progress_cb,
+        concurrency_override=max_workers,
     )
     return theme_summary, panels, log_path

@@ -29,7 +29,7 @@ class JobRegistry:
 
     def start_job(self, cfg: AppConfig, params: Dict[str, Any]) -> Dict[str, Any]:
         job_id = uuid.uuid4().hex[:10]
-        record = {
+        record: Dict[str, Any] = {
             "job_id": job_id,
             "status": "running",
             "created_at": datetime.now().isoformat(timespec="seconds"),
@@ -37,12 +37,39 @@ class JobRegistry:
             "params": params,
             "run_id": None,
             "error": None,
+            "progress": {
+                "stage": "queued",
+                "percent": 2,
+                "message": "任务已启动，正在初始化...",
+                "character_name": "",
+                "completed_panels": 0,
+                "failed_panels": 0,
+                "total_panels": 9,
+                "panel_states": {str(i): "pending" for i in range(1, 10)},
+            },
         }
         with self._lock:
             self._jobs[job_id] = record
 
+        def _on_progress(event: Dict[str, Any]) -> None:
+            with self._lock:
+                prog = record["progress"]
+                for k in (
+                    "stage",
+                    "percent",
+                    "message",
+                    "character_name",
+                    "completed_panels",
+                    "failed_panels",
+                    "total_panels",
+                    "panel_states",
+                ):
+                    if k in event and event[k] is not None:
+                        prog[k] = event[k]
+
         def _worker() -> None:
             try:
+                conc = params.get("concurrency")
                 manifest = run_pipeline(
                     cfg=cfg,
                     target_date_str=params.get("date") or "today",
@@ -52,16 +79,22 @@ class JobRegistry:
                     engine_override=params.get("engine") or None,
                     mock=bool(params.get("mock", False)),
                     fallback_to_direct=True,
+                    concurrency_override=int(conc) if conc else None,
+                    progress_cb=_on_progress,
                 )
                 with self._lock:
                     record["status"] = "completed"
                     record["run_id"] = manifest.run_id
                     record["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                    record["progress"]["stage"] = "completed"
+                    record["progress"]["percent"] = 100
             except Exception as exc:
                 with self._lock:
                     record["status"] = "failed"
                     record["error"] = f"{exc}\n{traceback.format_exc(limit=3)}"
                     record["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                    record["progress"]["stage"] = "failed"
+                    record["progress"]["message"] = f"生成失败：{exc}"
 
         thread = threading.Thread(target=_worker, daemon=True)
         thread.start()
@@ -124,9 +157,9 @@ def list_all_runs(runs_dir: Path) -> List[Dict[str, Any]]:
                     "created_at": full.get("created_at", ""),
                     "engine": full.get("engine", ""),
                     "status": full.get("status", ""),
-                    "display_name": char.get("display_name") or char.get("name_full") or run_id,
+                    "display_name": char.get("display_name") or char.get("name_zh") or char.get("name_full") or run_id,
                     "name_full": char.get("name_full", ""),
-                    "series_title": char.get("series_title", ""),
+                    "series_title": char.get("series_zh") or char.get("series_title", ""),
                     "panel_ok": ok_panels,
                     "panel_total": len(panels),
                     "thumb_url": (full.get("urls") or {}).get("grid_clean", ""),

@@ -16,9 +16,16 @@ from pathlib import Path
 
 from PIL import Image
 
-from anime_bday.codex_runner import _build_codex_env, _harvest_new_image, _snapshot_candidate_images
+from anime_bday.codex_runner import (
+    _build_codex_env,
+    _harvest_new_image,
+    _snapshot_candidate_images,
+)
 from anime_bday.config import load_config
+from anime_bday.models import CharacterInfo
 from anime_bday.pipeline import run_pipeline
+from anime_bday.sources.bangumi import _extract_zh_name
+from anime_bday.sources.zh_name import is_clean_zh_cn, normalize_zh_cn, resolve_mainland_zh_name
 from anime_bday.web.server import create_server
 
 
@@ -38,17 +45,48 @@ class TestAnimeBirthdayPipeline(unittest.TestCase):
             else:
                 os.environ["OPENAI_API_KEY"] = old_key
 
-    def test_harvest_new_image_recovers_file_in_run_dir(self) -> None:
+    def test_mainland_zh_cn_name_normalization_and_bangumi_extract(self) -> None:
+        self.assertEqual(normalize_zh_cn("牧瀨紅莉栖（命运石之门）"), "牧濑红莉栖")
+        self.assertTrue(is_clean_zh_cn("芙莉莲"))
+        self.assertFalse(is_clean_zh_cn("レム"))
+
+        # Bangumi infobox with HK/TW vs Mainland aliases must pick Mainland
+        infobox = [
+            {
+                "key": "别名",
+                "value": [
+                    {"k": "港台译名", "v": "雷姆"},
+                    {"k": "大陆译名", "v": "蕾姆"},
+                ],
+            }
+        ]
+        self.assertEqual(_extract_zh_name(infobox), "蕾姆")
+
+        # Pure Kanji native name converts to Simplified Chinese offline
+        char = CharacterInfo(
+            source="anilist",
+            character_id="1",
+            name_full="Makise Kurisu",
+            name_native="牧瀨紅莉栖",
+        )
+        resolved = resolve_mainland_zh_name(char, allow_network=False)
+        self.assertEqual(resolved.name_zh, "牧濑红莉栖")
+
+    def test_harvest_new_image_prefers_race_free_stdout_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = Path(tmp)
             before = _snapshot_candidate_images(run_dir)
-            # Simulate Codex saving a generated image under a stray filename
-            stray = run_dir / "generated_tmp.png"
-            Image.new("RGB", (256, 256), (255, 120, 170)).save(stray, format="PNG")
+            img_a = run_dir / "worker_a.png"
+            img_b = run_dir / "worker_b.png"
+            Image.new("RGB", (256, 256), (255, 100, 140)).save(img_a, format="PNG")
+            Image.new("RGB", (256, 256), (80, 180, 255)).save(img_b, format="PNG")
+
             dest = run_dir / "panels" / "panel_01.png"
-            ok = _harvest_new_image(run_dir, before, dest)
+            fake_stdout = json.dumps({"type": "item.completed", "path": str(img_a)})
+            ok = _harvest_new_image(run_dir, before, dest, stdout_text=fake_stdout)
             self.assertTrue(ok)
-            self.assertTrue(dest.exists())
+            with Image.open(dest) as saved:
+                self.assertEqual(saved.getpixel((10, 10)), (255, 100, 140))
 
     def test_end_to_end_mock_pipeline_and_web_server_with_auth(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -185,29 +223,35 @@ class TestAnimeBirthdayPipeline(unittest.TestCase):
                     urllib.request.urlopen(req_bad)
                 self.assertIn(ctx.exception.code, (400, 403, 404))
 
-                # Authenticated POST /api/trigger
+                # Authenticated POST /api/trigger with concurrency and progress tracking
                 req_trig = urllib.request.Request(
                     f"{base}/api/trigger",
-                    data=json.dumps({"date": "2026-12-09", "pick": 2, "engine": "direct", "mock": True}).encode("utf-8"),
+                    data=json.dumps(
+                        {"date": "2026-12-09", "pick": 2, "engine": "direct", "concurrency": 4, "mock": True}
+                    ).encode("utf-8"),
                     headers={**auth_hdr, "Content-Type": "application/json"},
                     method="POST",
                 )
                 with urllib.request.urlopen(req_trig) as resp:
                     self.assertEqual(resp.status, 202)
                     job = json.loads(resp.read().decode("utf-8"))["job"]
+                    self.assertIn("progress", job)
 
                 deadline = time.time() + 20
-                final_status = "running"
+                final_job = None
                 while time.time() < deadline:
                     req_jobs = urllib.request.Request(f"{base}/api/jobs", headers=auth_hdr)
                     with urllib.request.urlopen(req_jobs) as resp:
                         jobs = json.loads(resp.read().decode("utf-8"))["jobs"]
                     matched = [j for j in jobs if j["job_id"] == job["job_id"]]
                     if matched and matched[0]["status"] != "running":
-                        final_status = matched[0]["status"]
+                        final_job = matched[0]
                         break
-                    time.sleep(0.25)
-                self.assertEqual(final_status, "completed")
+                    time.sleep(0.2)
+                self.assertIsNotNone(final_job)
+                self.assertEqual(final_job["status"], "completed")
+                self.assertEqual(final_job["progress"]["percent"], 100)
+                self.assertEqual(final_job["progress"]["completed_panels"], 9)
             finally:
                 server.shutdown()
                 server.server_close()

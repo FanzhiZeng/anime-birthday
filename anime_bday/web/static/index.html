@@ -34,6 +34,23 @@
     </aside>
 
     <main class="main-content">
+      <section id="liveProgressCard" class="progress-card hidden">
+        <div class="progress-head">
+          <div>
+            <span id="progressBadge" class="pill pill-pink">生成中</span>
+            <strong id="progressTitle" class="progress-title">正在准备任务...</strong>
+          </div>
+          <span id="progressPercent" class="progress-percent">0%</span>
+        </div>
+        <div class="progress-track">
+          <div id="progressFill" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <div class="progress-foot">
+          <span id="progressMsg" class="progress-msg">正在初始化...</span>
+          <div id="progressPanels" class="panel-dots"></div>
+        </div>
+      </section>
+
       <div id="emptyState" class="empty-state">
         <div class="empty-icon">✨</div>
         <h2>还没有生贺九宫格作品</h2>
@@ -158,15 +175,19 @@
           <label>
             <span>核心引擎</span>
             <select name="engine">
-              <option value="codex" selected>Codex Core（推荐）</option>
+              <option value="codex" selected>Codex 订阅模式（推荐）</option>
               <option value="direct">Direct Python</option>
             </select>
           </label>
-          <label class="checkbox-label">
-            <input type="checkbox" name="mock" />
-            <span>离线 Mock 预览模式（不消耗 API 额度）</span>
+          <label>
+            <span>并行生图并发数 (1-9)</span>
+            <input type="number" name="concurrency" value="3" min="1" max="9" />
           </label>
         </div>
+        <label class="checkbox-label" style="padding-top:4px;">
+          <input type="checkbox" name="mock" />
+          <span>离线 Mock 预览模式（不消耗订阅/API 额度）</span>
+        </label>
         <div class="modal-actions">
           <button type="button" id="cancelTriggerBtn" class="btn-secondary">取消</button>
           <button type="submit" class="btn-primary">开始生成</button>
