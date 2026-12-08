@@ -1,0 +1,16 @@
+# 复制到 /etc/systemd/system/anime-bday-daily.timer
+# 启用命令：
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now anime-bday-web.service anime-bday-daily.timer
+
+[Unit]
+Description=Run Anime Birthday 9-Grid Generator every day at 08:00
+
+[Timer]
+OnCalendar=*-*-* 08:00:00
+# 若 08:00 时服务器恰好关机或重启，恢复后自动补跑当天任务
+Persistent=true
+Unit=anime-bday-daily.service
+
+[Install]
+WantedBy=timers.target

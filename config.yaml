@@ -1,0 +1,72 @@
+# Anime Birthday 9-Grid Pipeline Configuration
+# 默认采用「Codex ChatGPT 订阅额度原生生图 ($imagegen)」，无需 OPENAI_API_KEY
+
+pipeline:
+  # 核心执行引擎:
+  #   "codex"  - (推荐) 由 Codex CLI 编排分镜并调用生图
+  #   "direct" - 直接由 Python 调用 OpenAI Images API（仅在走 API 付费模式时使用）
+  engine: "codex"
+  # 筛选今日寿星的性别偏好: "female" | "male" | "any"
+  preferred_gender: "female"
+  # 每次最多拉取多少位候选寿星（按人气排序，默认取第 1 名）
+  top_candidates: 10
+  # 输出数据目录（相对项目根目录或绝对路径）
+  data_dir: "data"
+  # 日志目录
+  log_dir: "logs"
+
+sources:
+  anilist_cache_ttl_days: 30
+  anilist_index_pages: 20
+  enable_bangumi_enrichment: true
+  max_reference_images: 3
+  enable_pixiv: true
+  enable_booru_fallback: true
+
+codex:
+  # Codex CLI 命令路径（Linux/Windows 默认 PATH 中的 codex）
+  binary: "codex"
+  # 生图模式:
+  #   "subscription" - (推荐) 使用 ChatGPT Plus/Pro 订阅额度的 Codex 内置 $imagegen 生图，零 API 费用
+  #   "api_tool"     - 由 Codex 调用本地 gpt_image_tool.py 走 OPENAI_API_KEY
+  image_mode: "subscription"
+  # 订阅模式执行策略:
+  #   "per_panel"      - (推荐云服务器) 先规划 9 宫格分镜，再逐张触发 $imagegen；支持断点续跑与限流间隔，不怕中途失败
+  #   "single_session" - 单次长会话内规划并连续生成 9 张图（缺失格会自动补齐）
+  strategy: "per_panel"
+  # 订阅模式下强制屏蔽子进程中的 OPENAI_API_KEY，确保 100% 走 ChatGPT 订阅额度而不误扣 API 费用
+  unset_openai_api_key: true
+  # 可选：指定 Codex 模型（留空使用 Codex 默认账号模型）
+  model: ""
+  # Codex 沙箱权限：subscription 模式只需写入当前工作区（workspace-write）即可安全运行
+  sandbox: "workspace-write"
+  # 每张图之间等待秒数（减轻 ChatGPT Plus 订阅滚动窗口限流压力）
+  panel_cooldown_seconds: 8
+  # 单次 Codex 调用超时（秒）
+  timeout_seconds: 420
+  # 单张分镜失败重试次数
+  panel_retries: 1
+
+gpt_image:
+  # 仅在 image_mode: "api_tool" 或 engine: "direct" 时生效
+  model: "gpt-image-1.5"
+  size: "1024x1024"
+  quality: "high"
+  max_refs_per_call: 3
+  max_retries: 2
+  timeout_seconds: 180
+
+grid:
+  tile_size: 1024
+  clean_gap: 16
+  poster_gap: 24
+  clean_bg_color: "#FFFDF9"
+  poster_bg_color: "#16161E"
+  accent_color: "#FF7BA9"
+  # 可选：手动指定支持中文的字体文件路径（留空则自动探测 Linux Noto/文泉驿 或 Windows 微软雅黑）
+  font_path: ""
+
+web:
+  # 云服务器建议用 127.0.0.1 配合 Caddy/Nginx 反代，或按需改为 0.0.0.0
+  host: "127.0.0.1"
+  port: 8787

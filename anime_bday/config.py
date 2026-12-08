@@ -1,0 +1,157 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict
+
+import yaml
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def load_dotenv(env_path: Path | None = None) -> None:
+    """Minimal .env loader (does not overwrite existing environment variables)."""
+    path = env_path or (PROJECT_ROOT / ".env")
+    if not path.exists():
+        return
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+@dataclass
+class PipelineSettings:
+    engine: str = "codex"
+    preferred_gender: str = "female"
+    top_candidates: int = 10
+    data_dir: str = "data"
+    log_dir: str = "logs"
+
+
+@dataclass
+class SourceSettings:
+    anilist_cache_ttl_days: int = 30
+    anilist_index_pages: int = 20
+    enable_bangumi_enrichment: bool = True
+    max_reference_images: int = 3
+    enable_pixiv: bool = True
+    enable_booru_fallback: bool = True
+
+
+@dataclass
+class CodexSettings:
+    binary: str = "codex"
+    image_mode: str = "subscription"  # "subscription" | "api_tool"
+    strategy: str = "per_panel"       # "per_panel" | "single_session"
+    unset_openai_api_key: bool = True
+    model: str = ""
+    sandbox: str = "workspace-write"
+    panel_cooldown_seconds: int = 8
+    timeout_seconds: int = 420
+    panel_retries: int = 1
+
+
+@dataclass
+class GptImageSettings:
+    model: str = "gpt-image-1.5"
+    size: str = "1024x1024"
+    quality: str = "high"
+    max_refs_per_call: int = 3
+    max_retries: int = 2
+    timeout_seconds: int = 180
+
+
+@dataclass
+class GridSettings:
+    tile_size: int = 1024
+    clean_gap: int = 16
+    poster_gap: int = 24
+    clean_bg_color: str = "#FFFDF9"
+    poster_bg_color: str = "#16161E"
+    accent_color: str = "#FF7BA9"
+    font_path: str = ""
+
+
+@dataclass
+class WebSettings:
+    host: str = "127.0.0.1"
+    port: int = 8787
+
+
+@dataclass
+class AppConfig:
+    root_dir: Path = PROJECT_ROOT
+    pipeline: PipelineSettings = field(default_factory=PipelineSettings)
+    sources: SourceSettings = field(default_factory=SourceSettings)
+    codex: CodexSettings = field(default_factory=CodexSettings)
+    gpt_image: GptImageSettings = field(default_factory=GptImageSettings)
+    grid: GridSettings = field(default_factory=GridSettings)
+    web: WebSettings = field(default_factory=WebSettings)
+
+    @property
+    def data_path(self) -> Path:
+        p = Path(self.pipeline.data_dir)
+        return p if p.is_absolute() else (self.root_dir / p)
+
+    @property
+    def log_path(self) -> Path:
+        p = Path(self.pipeline.log_dir)
+        return p if p.is_absolute() else (self.root_dir / p)
+
+    @property
+    def openai_api_key(self) -> str:
+        return os.environ.get("OPENAI_API_KEY", "").strip()
+
+    @property
+    def openai_base_url(self) -> str:
+        return os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
+
+    @property
+    def pixiv_refresh_token(self) -> str:
+        return os.environ.get("PIXIV_REFRESH_TOKEN", "").strip()
+
+    @property
+    def pixiv_phpsessid(self) -> str:
+        return os.environ.get("PIXIV_PHPSESSID", "").strip()
+
+    @property
+    def codex_binary(self) -> str:
+        return os.environ.get("CODEX_BIN", "").strip() or self.codex.binary
+
+    @property
+    def web_auth_user(self) -> str:
+        return os.environ.get("WEB_AUTH_USER", "").strip()
+
+    @property
+    def web_auth_pass(self) -> str:
+        return os.environ.get("WEB_AUTH_PASS", "").strip()
+
+
+def _merge_dataclass(instance: Any, overrides: Dict[str, Any]) -> None:
+    if not isinstance(overrides, dict):
+        return
+    for key, value in overrides.items():
+        if hasattr(instance, key) and value is not None:
+            setattr(instance, key, value)
+
+
+def load_config(config_path: Path | None = None) -> AppConfig:
+    load_dotenv()
+    cfg = AppConfig()
+    path = config_path or (PROJECT_ROOT / "config.yaml")
+    if path.exists():
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        _merge_dataclass(cfg.pipeline, raw.get("pipeline", {}))
+        _merge_dataclass(cfg.sources, raw.get("sources", {}))
+        _merge_dataclass(cfg.codex, raw.get("codex", {}))
+        _merge_dataclass(cfg.gpt_image, raw.get("gpt_image", {}))
+        _merge_dataclass(cfg.grid, raw.get("grid", {}))
+        _merge_dataclass(cfg.web, raw.get("web", {}))
+    return cfg

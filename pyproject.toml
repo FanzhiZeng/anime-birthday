@@ -1,0 +1,26 @@
+[project]
+name = "anime-birthday-pipeline"
+version = "0.1.0"
+description = "Daily anime character birthday 9-grid illustration pipeline powered by Codex (ChatGPT subscription) and GPT Image."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pillow>=10.0.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+pixiv = ["pixivpy3>=3.7.5"]
+openai-sdk = ["openai>=1.70.0"]
+
+[project.scripts]
+anime-bday = "anime_bday.pipeline:main"
+anime-bday-web = "anime_bday.web.server:main"
+anime-bday-image = "anime_bday.tools.gpt_image_tool:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["anime_bday"]

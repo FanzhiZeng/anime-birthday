@@ -1,0 +1,49 @@
+# Anime Birthday 9-Grid Pipeline Configuration
+# 默认采用「Codex ChatGPT 订阅额度原生生图 ($imagegen)」，无需 OPENAI_API_KEY
+
+pipeline:
+  engine: "codex"
+  preferred_gender: "female"
+  top_candidates: 10
+  data_dir: "data"
+  log_dir: "logs"
+
+sources:
+  anilist_cache_ttl_days: 30
+  anilist_index_pages: 20
+  enable_bangumi_enrichment: true
+  max_reference_images: 3
+  enable_pixiv: true
+  enable_booru_fallback: true
+
+codex:
+  binary: "codex"
+  image_mode: "subscription"
+  strategy: "per_panel"
+  unset_openai_api_key: true
+  model: ""
+  sandbox: "workspace-write"
+  panel_cooldown_seconds: 8
+  timeout_seconds: 420
+  panel_retries: 1
+
+gpt_image:
+  model: "gpt-image-1.5"
+  size: "1024x1024"
+  quality: "high"
+  max_refs_per_call: 3
+  max_retries: 2
+  timeout_seconds: 180
+
+grid:
+  tile_size: 1024
+  clean_gap: 16
+  poster_gap: 24
+  clean_bg_color: "#FFFDF9"
+  poster_bg_color: "#16161E"
+  accent_color: "#FF7BA9"
+  font_path: ""
+
+web:
+  host: "127.0.0.1"
+  port: 8787

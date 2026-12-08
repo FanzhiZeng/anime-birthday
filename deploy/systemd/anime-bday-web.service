@@ -1,0 +1,19 @@
+# 复制到 /etc/systemd/system/anime-bday-web.service
+# 请把 User 和路径中的 ubuntu / /opt/anime-birthday-pipeline 替换为你云服务器上的实际用户名与目录
+
+[Unit]
+Description=Anime Birthday 9-Grid Web Gallery
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/anime-birthday-pipeline
+Environment=PATH=/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin:/home/ubuntu/.npm-global/bin
+ExecStart=/home/ubuntu/.local/bin/uv run anime-bday-web --host 127.0.0.1 --port 8787
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
