@@ -160,13 +160,19 @@ class ASGITestClient:
         json_body: Any = None,
         data: dict[str, Any] | None = None,
         files: dict[str, tuple[str, bytes, str]] | None = None,
+        raw_body: bytes | None = None,
         headers: dict[str, str] | None = None,
         include_cookies: bool = True,
+        client_ip: str = "127.0.0.1",
+        omit_content_length: bool = False,
+        chunk_size: int | None = None,
     ) -> ASGIResponse:
         parsed = urllib.parse.urlsplit(url)
         req_headers: dict[str, str] = {"host": self.host}
         body = b""
-        if json_body is not None:
+        if raw_body is not None:
+            body = raw_body
+        elif json_body is not None:
             body = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
             req_headers["content-type"] = "application/json"
         elif files is not None:
@@ -180,7 +186,7 @@ class ASGITestClient:
             req_headers["cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
         for k, v in (headers or {}).items():
             req_headers[k.lower()] = v
-        if body:
+        if body and not omit_content_length and "content-length" not in req_headers:
             req_headers["content-length"] = str(len(body))
 
         asgi_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in req_headers.items()]
@@ -198,21 +204,29 @@ class ASGITestClient:
             "query_string": parsed.query.encode("ascii"),
             "root_path": "",
             "headers": asgi_headers,
-            "client": ("127.0.0.1", 50000),
+            "client": (client_ip, 50000),
             "server": (host_only, server_port),
         }
 
         async def _call() -> ASGIResponse:
-            sent_body = False
+            offset = 0
+            sent_empty = False
             status_code = 500
             raw_headers: list[tuple[str, str]] = []
             chunks: list[bytes] = []
 
             async def receive() -> dict[str, Any]:
-                nonlocal sent_body
-                if not sent_body:
-                    sent_body = True
-                    return {"type": "http.request", "body": body, "more_body": False}
+                nonlocal offset, sent_empty
+                if not body:
+                    if not sent_empty:
+                        sent_empty = True
+                        return {"type": "http.request", "body": b"", "more_body": False}
+                    return {"type": "http.disconnect"}
+                if offset < len(body):
+                    step = chunk_size if chunk_size and chunk_size > 0 else len(body)
+                    part = body[offset : offset + step]
+                    offset += len(part)
+                    return {"type": "http.request", "body": part, "more_body": offset < len(body)}
                 return {"type": "http.disconnect"}
 
             async def send(message: dict[str, Any]) -> None:
@@ -247,6 +261,9 @@ class ASGITestClient:
 
     def get(self, url: str, **kwargs: Any) -> ASGIResponse:
         return self.request("GET", url, **kwargs)
+
+    def head(self, url: str, **kwargs: Any) -> ASGIResponse:
+        return self.request("HEAD", url, **kwargs)
 
     def post(self, url: str, **kwargs: Any) -> ASGIResponse:
         return self.request("POST", url, **kwargs)
@@ -951,6 +968,368 @@ class M3WebApiEndToEndTests(unittest.TestCase):
             200,
         )
         self.assertFalse(draft_dir.exists())
+
+    # ------------------------------------------------------------------
+    # 9. Hardening Regressions (Proxy Origin, LoginLimit, 413, 503, HEAD, 409)
+    # ------------------------------------------------------------------
+    def test_reverse_proxy_https_same_origin_and_per_ip_login_rate_limiting(self) -> None:
+        from anime_bday.web.app import create_app
+
+        # Build an app with WEB_COOKIE_SECURE=true behind local HTTP reverse proxy
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig(root_dir=Path(tmp))
+            cfg.web.cookie_secure = True
+            secure_app = create_app(cfg, start_background=False, clock_fn=lambda: self.fixed_now, mock=True)
+            proxy_client = ASGITestClient(secure_app, scheme="http", host="Bday.Example.Org")
+            proxy_client.startup()
+            try:
+                # Login sets __Host-session cookie
+                login_resp = proxy_client.post(
+                    "/api/auth/login",
+                    json_body={"username": "admin", "password": "admin-pass-123"},
+                    headers={"Origin": "https://bday.example.org"},
+                    client_ip="198.51.100.10",
+                )
+                self.assertEqual(login_resp.status_code, 200, login_resp.text)
+                self.assertIn("__Host-session", proxy_client.cookies)
+
+                # Cookie-authenticated write WITHOUT Sec-Fetch-Site over HTTP proxy with HTTPS Origin -> allowed
+                ok1 = proxy_client.post(
+                    "/api/admin/scheduler/run-now",
+                    json_body={"dry_run": True},
+                    headers={"Origin": "https://bday.example.org"},
+                    client_ip="198.51.100.10",
+                )
+                self.assertEqual(ok1.status_code, 200, ok1.text)
+
+                # Explicit default :443 port matches implicit HTTPS Host
+                ok2 = proxy_client.post(
+                    "/api/admin/scheduler/run-now",
+                    json_body={"dry_run": True},
+                    headers={"Origin": "https://bday.example.org:443"},
+                    client_ip="198.51.100.10",
+                )
+                self.assertEqual(ok2.status_code, 200, ok2.text)
+
+                # Wrong scheme (http) or non-matching port (:8443) -> 403 FORBIDDEN_ORIGIN
+                bad_scheme = proxy_client.post(
+                    "/api/admin/scheduler/run-now",
+                    json_body={"dry_run": True},
+                    headers={"Origin": "http://bday.example.org"},
+                    client_ip="198.51.100.10",
+                )
+                self.assertEqual(bad_scheme.status_code, 403)
+                self.assertEqual(bad_scheme.json()["error"]["code"], "FORBIDDEN_ORIGIN")
+
+                bad_port = proxy_client.post(
+                    "/api/admin/scheduler/run-now",
+                    json_body={"dry_run": True},
+                    headers={"Origin": "https://bday.example.org:8443"},
+                    client_ip="198.51.100.10",
+                )
+                self.assertEqual(bad_port.status_code, 403)
+                self.assertEqual(bad_port.json()["error"]["code"], "FORBIDDEN_ORIGIN")
+            finally:
+                proxy_client.close()
+
+        # LoginLimit: 10 consecutive successful logins from same IP do NOT rate-limit
+        for _ in range(10):
+            resp = self.client.post(
+                "/api/auth/login",
+                json_body={"username": "admin", "password": "admin-pass-123"},
+                headers={"Sec-Fetch-Site": "same-origin"},
+                client_ip="198.51.100.20",
+            )
+            self.assertEqual(resp.status_code, 200)
+
+        # Busy scrypt slot returns 429 LOGIN_RATE_LIMIT without consuming failure quota
+        self.assertTrue(self.app.state.login_limit.slot.acquire(blocking=False))
+        try:
+            busy = self.client.post(
+                "/api/auth/login",
+                json_body={"username": "admin", "password": "wrong"},
+                headers={"Sec-Fetch-Site": "same-origin"},
+                client_ip="203.0.113.5",
+            )
+            self.assertEqual(busy.status_code, 429)
+            self.assertEqual(busy.json()["error"]["code"], "LOGIN_RATE_LIMIT")
+        finally:
+            self.app.state.login_limit.slot.release()
+
+        # 8 bad attempts from attacker IP return 401; 9th returns 429 LOGIN_RATE_LIMIT
+        for i in range(8):
+            bad = self.client.post(
+                "/api/auth/login",
+                json_body={"username": "admin", "password": f"wrong-{i}"},
+                headers={"Sec-Fetch-Site": "same-origin"},
+                client_ip="203.0.113.5",
+            )
+            self.assertEqual(bad.status_code, 401)
+            self.assertEqual(bad.json()["error"]["code"], "INVALID_CREDENTIALS")
+
+        blocked = self.client.post(
+            "/api/auth/login",
+            json_body={"username": "admin", "password": "admin-pass-123"},
+            headers={"Sec-Fetch-Site": "same-origin"},
+            client_ip="203.0.113.5",
+        )
+        self.assertEqual(blocked.status_code, 429)
+        self.assertEqual(blocked.json()["error"]["code"], "LOGIN_RATE_LIMIT")
+
+        # Another real client IP is completely unaffected
+        other_ip = self.client.post(
+            "/api/auth/login",
+            json_body={"username": "admin", "password": "admin-pass-123"},
+            headers={"Sec-Fetch-Site": "same-origin"},
+            client_ip="198.51.100.99",
+        )
+        self.assertEqual(other_ip.status_code, 200)
+
+    def test_request_body_size_limits_content_length_and_chunked_streaming(self) -> None:
+        self._login("admin", "admin-pass-123")
+        oversize_json = json.dumps({"theme_summary_zh": "x" * (140 * 1024)}).encode("utf-8")
+
+        # 1) Content-Length > 128 KiB on normal JSON route -> 413 TOO_LARGE
+        cl_resp = self.client.patch(
+            f"/api/admin/runs/{self.pub_run_id}",
+            raw_body=oversize_json,
+            headers={"Sec-Fetch-Site": "same-origin", "Content-Type": "application/json"},
+        )
+        self.assertEqual(cl_resp.status_code, 413)
+        self.assertEqual(cl_resp.json()["error"]["code"], "TOO_LARGE")
+
+        # 2) Chunked streaming > 128 KiB without Content-Length -> identical 413 TOO_LARGE (never 500)
+        chunked_resp = self.client.patch(
+            f"/api/admin/runs/{self.pub_run_id}",
+            raw_body=oversize_json,
+            headers={"Sec-Fetch-Site": "same-origin", "Content-Type": "application/json"},
+            omit_content_length=True,
+            chunk_size=16 * 1024,
+        )
+        self.assertEqual(chunked_resp.status_code, 413)
+        self.assertEqual(chunked_resp.json()["error"]["code"], "TOO_LARGE")
+
+        # 3) Non-redraw route cannot abuse multipart/form-data to bypass the 128 KiB cap
+        non_upload_mp = self.client.post(
+            "/api/admin/scheduler/run-now",
+            raw_body=b"a" * (200 * 1024),
+            headers={"Sec-Fetch-Site": "same-origin", "Content-Type": "multipart/form-data; boundary=abc"},
+        )
+        self.assertEqual(non_upload_mp.status_code, 413)
+        self.assertEqual(non_upload_mp.json()["error"]["code"], "TOO_LARGE")
+
+        # 4) Redraw route allows uppercase MULTIPART/FORM-DATA > 128 KiB (within 10 MiB + 128 KiB)
+        # Generate a PNG slightly larger than 128 KiB (random bytes compressed won't shrink below 128 KiB)
+        rng_img = Image.frombytes("RGB", (320, 320), os.urandom(320 * 320 * 3))
+        buf = io.BytesIO()
+        rng_img.save(buf, format="PNG")
+        rng_img.close()
+        big_png = buf.getvalue()
+        self.assertGreater(len(big_png), 128 * 1024)
+
+        body, ctype = _encode_multipart(
+            {"panel_index": "4", "prompt": "re-draw with big ref", "ref_paths_json": '["references/ref_01.png"]'},
+            {"upload_ref": ("big_ref.png", big_png, "image/png")},
+        )
+        upper_ctype = ctype.replace("multipart/form-data", "MULTIPART/FORM-DATA")
+        redraw_ok = self.client.post(
+            f"/api/admin/runs/{self.pub_run_id}/redraw",
+            raw_body=body,
+            headers={"Sec-Fetch-Site": "same-origin", "Content-Type": upper_ctype},
+        )
+        self.assertEqual(redraw_ok.status_code, 202, redraw_ok.text)
+
+        # 5) Redraw route exceeding 10 MiB + 128 KiB -> 413 TOO_LARGE
+        too_big = self.client.post(
+            f"/api/admin/runs/{self.pub_run_id}/redraw",
+            raw_body=b"",
+            headers={
+                "Sec-Fetch-Site": "same-origin",
+                "Content-Type": "multipart/form-data; boundary=x",
+                "Content-Length": str(11 * 1024 * 1024),
+            },
+        )
+        self.assertEqual(too_big.status_code, 413)
+        self.assertEqual(too_big.json()["error"]["code"], "TOO_LARGE")
+
+    def test_visibility_503_contract_uses_app_rebuilder_and_publish_now_conflict(self) -> None:
+        self._login("admin", "admin-pass-123")
+        real_rebuilder = self.app.state.rebuilder
+
+        class _FailingRebuilder:
+            def rebuild_run(self, run_id: str) -> dict[str, Any]:
+                raise RuntimeError("Simulated I/O error")
+
+        class _DirtyRebuilder:
+            def rebuild_run(self, run_id: str) -> dict[str, Any]:
+                return {"run_id": run_id, "artifacts_dirty": 1}
+
+        # 1) Failing app.state.rebuilder -> 503 ARTIFACT_REBUILD_FAILED with retry_url
+        self.app.state.rebuilder = _FailingRebuilder()
+        try:
+            fail_resp = self.client.patch(
+                f"/api/admin/runs/{self.pub_run_id}/panels/1/visibility",
+                json_body={"visibility": "hidden"},
+                headers={"Sec-Fetch-Site": "same-origin"},
+            )
+        finally:
+            self.app.state.rebuilder = real_rebuilder
+
+        self.assertEqual(fail_resp.status_code, 503)
+        err = fail_resp.json()["error"]
+        self.assertEqual(err["code"], "ARTIFACT_REBUILD_FAILED")
+        self.assertEqual(err["detail"]["visibility_saved"], True)
+        self.assertEqual(err["detail"]["artifacts_dirty"], 1)
+        retry_url = err["detail"]["retry_url"]
+        self.assertEqual(retry_url, f"/api/admin/runs/{self.pub_run_id}/rebuild-artifacts")
+
+        # 2) Post-retry still dirty -> also 503 ARTIFACT_REBUILD_FAILED
+        self.app.state.rebuilder = _DirtyRebuilder()
+        try:
+            dirty_resp = self.client.patch(
+                f"/api/admin/runs/{self.pub_run_id}/panels/1/visibility",
+                json_body={"visibility": "members"},
+                headers={"Sec-Fetch-Site": "same-origin"},
+            )
+        finally:
+            self.app.state.rebuilder = real_rebuilder
+        self.assertEqual(dirty_resp.status_code, 503)
+        self.assertEqual(dirty_resp.json()["error"]["code"], "ARTIFACT_REBUILD_FAILED")
+
+        # 3) Retry via retry_url recovers cleanly
+        retry_resp = self.client.post(retry_url, headers={"Sec-Fetch-Site": "same-origin"})
+        self.assertEqual(retry_resp.status_code, 200)
+        self.assertEqual(retry_resp.json()["artifacts_dirty"], 0)
+
+        # 4) publish-now: unapproved manual draft -> 409 STATE_CONFLICT
+        unapproved = self.client.post(
+            f"/api/admin/runs/{self.draft_run_id}/publish-now",
+            headers={"Sec-Fetch-Site": "same-origin"},
+        )
+        self.assertEqual(unapproved.status_code, 409)
+        self.assertEqual(unapproved.json()["error"]["code"], "STATE_CONFLICT")
+
+        # 5) publish-now: concurrent stale/dirty publish returning published=False -> 409 STATE_CONFLICT
+        with patch.object(self.app.state.scheduler, "try_publish_run", return_value={"published": False}):
+            stale_pub = self.client.post(
+                f"/api/admin/runs/{self.draft_run_id}/publish-now",
+                headers={"Sec-Fetch-Site": "same-origin"},
+            )
+        self.assertEqual(stale_pub.status_code, 409)
+        self.assertEqual(stale_pub.json()["error"]["code"], "STATE_CONFLICT")
+
+        # 6) Approve draft then publish-now -> 200 published=True, and idempotent replay -> 200 published=True
+        detail = self.client.get(f"/api/characters/{self.today_char_id}?run_id={self.draft_run_id}").json()
+        rev = detail["active_run"]["revision"]
+        self.assertEqual(
+            self.client.post(
+                f"/api/admin/runs/{self.draft_run_id}/approve-publication",
+                json_body={"revision": rev},
+                headers={"Sec-Fetch-Site": "same-origin"},
+            ).status_code,
+            200,
+        )
+        pub1 = self.client.post(
+            f"/api/admin/runs/{self.draft_run_id}/publish-now",
+            headers={"Sec-Fetch-Site": "same-origin"},
+        )
+        self.assertEqual(pub1.status_code, 200)
+        self.assertTrue(pub1.json()["published"])
+
+        pub2 = self.client.post(
+            f"/api/admin/runs/{self.draft_run_id}/publish-now",
+            headers={"Sec-Fetch-Site": "same-origin"},
+        )
+        self.assertEqual(pub2.status_code, 200)
+        self.assertTrue(pub2.json()["published"])
+
+    def test_media_head_routes_email_in_use_admin_birthdays_and_gender_filtered_system(self) -> None:
+        # 1) HEAD on all 7 media routes: Guest vs Member auth + exact Content-Length + empty body
+        guest_allowed = [
+            "/api/media/avatars/9001.webp",
+            f"/api/media/runs/{self.pub_run_id}/thumb/1",
+            f"/api/media/runs/{self.pub_run_id}/grid-thumb/clean",
+        ]
+        guest_denied = [
+            f"/api/media/runs/{self.pub_run_id}/original/1",
+            f"/api/media/runs/{self.pub_run_id}/grid/clean",
+            f"/api/media/runs/{self.pub_run_id}/bundle",
+            f"/api/media/runs/{self.pub_run_id}/ref/ref_01.png",
+        ]
+
+        self.client.clear_cookies()
+        for path in guest_allowed:
+            g = self.client.get(path)
+            h = self.client.head(path)
+            self.assertEqual(g.status_code, 200, path)
+            self.assertEqual(h.status_code, 200, path)
+            self.assertEqual(h.content, b"", path)
+            self.assertEqual(int(h.headers["content-length"]), len(g.content), path)
+
+        for path in guest_denied:
+            h = self.client.head(path)
+            self.assertEqual(h.status_code, 403, path)
+            self.assertEqual(h.content, b"", path)
+
+        self._login("friend1", "friend-pass-123")
+        for path in guest_allowed + guest_denied:
+            g = self.client.get(path)
+            h = self.client.head(path)
+            self.assertEqual(g.status_code, 200, path)
+            self.assertEqual(h.status_code, 200, path)
+            self.assertEqual(h.content, b"", path)
+            self.assertEqual(int(h.headers["content-length"]), len(g.content), path)
+        hidden_h = self.client.head(f"/api/media/runs/{self.pub_run_id}/thumb/9")
+        self.assertEqual(hidden_h.status_code, 403)
+        self.assertEqual(hidden_h.content, b"")
+
+        # 2) PUT /api/me/subscription returns 409 EMAIL_IN_USE for admin-added unbound email
+        self._login("admin", "admin-pass-123")
+        add_sub = self.client.post(
+            "/api/admin/subscribers",
+            json_body={"email": "taken@example.org", "nickname": "管理员手动添加"},
+            headers={"Sec-Fetch-Site": "same-origin"},
+        )
+        self.assertIn(add_sub.status_code, (200, 201))
+
+        self._login("friend1", "friend-pass-123")
+        dup_email = self.client.put(
+            "/api/me/subscription",
+            json_body={"email": "taken@example.org", "nickname": "好友1", "is_active": True},
+            headers={"Sec-Fetch-Site": "same-origin"},
+        )
+        self.assertEqual(dup_email.status_code, 409)
+        self.assertEqual(dup_email.json()["error"]["code"], "EMAIL_IN_USE")
+
+        # 3) GET /api/admin/system filters characters & covered_days by preferred_gender ("female")
+        self._login("admin", "admin-pass-123")
+        sys_before = self.client.get("/api/admin/system").json()
+        sync_index(
+            self.db,
+            [
+                CharacterInfo("anilist", "9099", "Male Hero", name_zh="男主", series_zh="测试番", birthday_month=5, birthday_day=5, gender="Male", favourites=99999),
+            ],
+        )
+        sys_after = self.client.get("/api/admin/system").json()
+        self.assertEqual(sys_after["characters"], sys_before["characters"])
+        self.assertEqual(sys_after["covered_days"], sys_before["covered_days"])
+
+        # 4) GET /api/birthdays preserves failed/interrupted status for Admin while Guest sees none
+        stamp = self.fixed_now.isoformat()
+        with self.db.connection() as conn:
+            conn.execute(
+                """INSERT INTO runs(id,character_id,date_str,birthday_mmdd,style_preset,mode,engine,
+                                    status,cover_confirmed,published,checkpoints_json,created_at,updated_at)
+                   VALUES('2026-04-07_fern_failed',?,'2026-04-07','04-07','classic_cel','auto','codex-mock',
+                          'failed',0,0,?,?,?)""",
+                (self.today_char2_id, dump_checkpoints(default_checkpoints()), stamp, stamp),
+            )
+        admin_bdays = {c["id"]: c["latest_run_status"] for c in self.client.get("/api/birthdays?date=04-07").json()["characters"]}
+        self.assertEqual(admin_bdays[self.today_char2_id], "failed")
+
+        self.client.clear_cookies()
+        guest_bdays = {c["id"]: c["latest_run_status"] for c in self.client.get("/api/birthdays?date=04-07").json()["characters"]}
+        self.assertEqual(guest_bdays[self.today_char2_id], "none")
 
 
 if __name__ == "__main__":
