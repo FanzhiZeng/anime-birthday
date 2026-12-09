@@ -109,28 +109,47 @@ class SchedulerService:
                 failures.append(rid)
         return {"rebuilt": rebuilt, "failed": failures}
 
-    def enqueue_job(self, job_type, *, run_id=None, character_id=None, request_id=None, payload=None, created_by=None):
+    def queue_in_transaction(self, conn, job_type, *, run_id=None, character_id=None, request_id=None,
+                             payload=None, created_by=None):
+        """Caller holds BEGIN IMMEDIATE so a domain change and its job commit together."""
         payload = dict(payload or {})
+        was_visible = False
+        if job_type != "sync_characters":
+            run, panels = snapshot(conn, run_id)
+            if job_type == "redraw_panel":
+                index = payload["panel_index"]
+                panel = next((p for p in panels if p["panel_index"] == index), None)
+                if not panel:
+                    raise ValueError("Unknown panel")
+                busy = conn.execute("""SELECT 1 FROM jobs WHERE run_id=? AND job_type='redraw_panel'
+                                    AND status IN ('queued','running') AND json_extract(payload_json,'$.panel_index')=?""",
+                                    (run_id, index)).fetchone()
+                if busy:
+                    raise ValueError("RUN_BUSY")
+                was_visible = hide_for_redraw(conn, run, panel)
+        job_id = _insert_job(conn, job_type, run_id, character_id, request_id, payload,
+                             created_by, self.clock().isoformat())
+        if request_id is not None:
+            conn.execute("UPDATE generation_requests SET linked_job_id=?,updated_at=? WHERE id=?",
+                         (job_id, self.clock().isoformat(), request_id))
+        return job_id, was_visible
+
+    def after_enqueue(self, run_id, was_visible):
+        self._wake.set()
+        if was_visible:
+            try:
+                self.rebuilder.rebuild_run(run_id)
+            except Exception:
+                # The job is already durable and old pointers are already revoked.
+                log.exception("Post-enqueue rebuild needs retry for %s", run_id)
+
+    def enqueue_job(self, job_type, *, run_id=None, character_id=None, request_id=None, payload=None, created_by=None):
         with self.db.connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if job_type != "sync_characters":
-                run, panels = snapshot(conn, run_id)
-                if job_type == "redraw_panel":
-                    index = payload["panel_index"]
-                    panel = next((p for p in panels if p["panel_index"] == index), None)
-                    if not panel:
-                        raise ValueError("Unknown panel")
-                    busy = conn.execute("""SELECT 1 FROM jobs WHERE run_id=? AND job_type='redraw_panel'
-                                        AND status IN ('queued','running') AND json_extract(payload_json,'$.panel_index')=?""",
-                                        (run_id, index)).fetchone()
-                    if busy:
-                        raise ValueError("RUN_BUSY")
-                    was_visible = hide_for_redraw(conn, run, panel)
-            job_id = _insert_job(conn, job_type, run_id, character_id, request_id, payload,
-                                 created_by, self.clock().isoformat())
-        self._wake.set()
-        if job_type == "redraw_panel" and was_visible:
-            self.rebuilder.rebuild_run(run_id)
+            job_id, was_visible = self.queue_in_transaction(
+                conn, job_type, run_id=run_id, character_id=character_id, request_id=request_id,
+                payload=payload, created_by=created_by)
+        self.after_enqueue(run_id, was_visible)
         return job_id
 
     def run_next_job(self):
@@ -199,6 +218,10 @@ class SchedulerService:
                              (stamp, job["request_id"]))
         return True
 
+    @property
+    def heartbeat_running(self):
+        return len(self._threads) == 2 and self._threads[1].is_alive()
+
     def start(self):
         if self._threads:
             return
@@ -234,14 +257,14 @@ class SchedulerService:
                     log.exception("Heartbeat failed at %s", tick.__name__)
             self._stop.wait(30)
 
-    def tick_advance_generation(self, now, *, dry_run=False):
+    def tick_advance_generation(self, now, *, dry_run=False, force=False):
         with self.db.connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             settings = conn.execute("SELECT * FROM scheduler_settings").fetchone()
             local = now.astimezone(ZoneInfo(settings["timezone"]))
             target = local.date() + timedelta(days=settings["lead_days"])
             result = {"target_date": target.isoformat(), "enqueued": 0, "character_ids": []}
-            if not dry_run and (not settings["enabled"] or local.strftime("%H:%M") < settings["run_time"] or
+            if not (dry_run or force) and (not settings["enabled"] or local.strftime("%H:%M") < settings["run_time"] or
                                 settings["last_triggered_target_date"] == target.isoformat()):
                 return result
             gender = self.db.cfg.pipeline.preferred_gender.lower()

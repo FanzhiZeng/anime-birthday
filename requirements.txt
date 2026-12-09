@@ -1,7 +1,8 @@
 # Core runtime dependencies (keep in sync with pyproject.toml)
 Pillow>=10.0.0
 PyYAML>=6.0
-fastapi
+fastapi>=0.100
+pydantic>=2
 uvicorn[standard]
 python-multipart
 tzdata; sys_platform == 'win32'

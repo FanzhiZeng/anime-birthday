@@ -338,19 +338,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--host", default=None, help="Bind host (default from config.yaml)")
     parser.add_argument("--port", type=int, default=None, help="Bind port (default from config.yaml)")
     parser.add_argument("--config", default=None, help="Path to config.yaml")
+    parser.add_argument("--mock", action="store_true", help="Use isolated mock data and generation")
     args = parser.parse_args(argv)
 
     cfg = load_config(Path(args.config) if args.config else None)
-    server = create_server(cfg, host=args.host, port=args.port)
-    addr, port = server.server_address
-    print(f"🎂 Anime Birthday 9-Grid Gallery running at http://{addr}:{port}")
-    print("按 Ctrl+C 停止服务。")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\n服务已停止。")
-    finally:
-        server.server_close()
+    import uvicorn
+    from anime_bday.web.app import create_app
+    if args.mock:
+        cfg.pipeline.data_dir = str(cfg.data_path / "_mock")
+    uvicorn.run(create_app(cfg, start_background=True, mock=args.mock), host=args.host or cfg.web.host,
+                port=cfg.web.port if args.port is None else args.port, workers=1)
     return 0
 
 
