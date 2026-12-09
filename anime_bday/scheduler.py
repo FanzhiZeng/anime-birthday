@@ -23,6 +23,7 @@ log = logging.getLogger(__name__)
 @contextmanager
 def _worker_lease(db):
     """The OS releases the single worker lease even if the CLI or web process dies."""
+    db.path.parent.mkdir(parents=True, exist_ok=True)
     with (db.path.parent / ".generation.lock").open("a+b") as file:
         if os.name == "nt":
             import msvcrt
@@ -88,18 +89,25 @@ class SchedulerService:
         with _worker_lease(self.db) as acquired:
             if not acquired:
                 return {"busy": True, "rebuilt": 0, "failed": []}
-            reconcile_image_swaps(self.db)
+            swap_failures = reconcile_image_swaps(self.db)
             self.db.recover_interrupted()
         with self.db.connection() as conn:
             dirty = [r[0] for r in conn.execute("SELECT id FROM runs WHERE artifacts_dirty=1")]
-        failures = []
+        failures = list(swap_failures)
+        rebuilt = 0
         for rid in dirty:
+            if rid in swap_failures:
+                continue
             try:
-                self.rebuilder.rebuild_run(rid)
+                result = self.rebuilder.rebuild_run(rid)
+                if isinstance(result, dict) and result.get("stale"):
+                    failures.append(rid)
+                else:
+                    rebuilt += 1
             except Exception:
                 log.exception("Artifact recovery failed for %s", rid)
                 failures.append(rid)
-        return {"rebuilt": len(dirty) - len(failures), "failed": failures}
+        return {"rebuilt": rebuilt, "failed": failures}
 
     def enqueue_job(self, job_type, *, run_id=None, character_id=None, request_id=None, payload=None, created_by=None):
         payload = dict(payload or {})
@@ -117,11 +125,11 @@ class SchedulerService:
                                         (run_id, index)).fetchone()
                     if busy:
                         raise ValueError("RUN_BUSY")
-                    hide_for_redraw(conn, run, panel)
+                    was_visible = hide_for_redraw(conn, run, panel)
             job_id = _insert_job(conn, job_type, run_id, character_id, request_id, payload,
                                  created_by, self.clock().isoformat())
         self._wake.set()
-        if job_type == "redraw_panel" and run["published"]:
+        if job_type == "redraw_panel" and was_visible:
             self.rebuilder.rebuild_run(run_id)
         return job_id
 
@@ -181,6 +189,8 @@ class SchedulerService:
                 conn.execute("UPDATE jobs SET progress_json=json_set(progress_json,'$.percent',100) WHERE id=?",
                              (job["id"],))
             if state == "failed":
+                conn.execute("UPDATE generation_requests SET status='approved',updated_at=? "
+                             "WHERE id=? AND status='running'", (stamp, job["request_id"]))
                 conn.execute("""UPDATE runs SET status='failed',error=?,updated_at=? WHERE id=? AND published=0
                              AND status IN ('queued','planning','generating','composing')""", (error, stamp, rid))
             if state == "completed" and (kind == "redraw_panel" or
@@ -307,7 +317,7 @@ class SchedulerService:
                 settings = conn.execute("SELECT * FROM scheduler_settings").fetchone()
                 local = now.astimezone(ZoneInfo(settings["timezone"]))
                 today = local.date().isoformat()
-                if (not settings["enabled"] or settings["last_notified_date"] == today or
+                if (settings["last_notified_date"] == today or
                         local.strftime("%H:%M") < settings["notify_time"]):
                     return {"sent": False}
                 visible = conn.execute("""SELECT 1 FROM runs r JOIN panels p ON p.run_id=r.id WHERE

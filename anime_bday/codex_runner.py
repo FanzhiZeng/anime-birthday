@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import copy
 import os
 import re
@@ -324,9 +325,9 @@ def build_default_storyboard(character: CharacterInfo) -> Tuple[str, List[PanelS
 
 
 def _is_valid_image(path: Path) -> bool:
-    if not path.exists() or path.stat().st_size < 200:
-        return False
     try:
+        if not path.is_file() or path.stat().st_size < 200:
+            return False
         with Image.open(path) as img:
             w, h = img.size
             return w >= 128 and h >= 128
@@ -334,11 +335,15 @@ def _is_valid_image(path: Path) -> bool:
         return False
 
 
+def _generated_images_dir() -> Path:
+    return (Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "generated_images").resolve()
+
+
 def _snapshot_candidate_images(run_dir: Path) -> Set[Path]:
     """Snapshot existing generated images in ~/.codex/generated_images and run_dir."""
     found: Set[Path] = set()
     search_roots = [
-        Path.home() / ".codex" / "generated_images",
+        _generated_images_dir(),
         run_dir,
     ]
     for root in search_roots:
@@ -358,7 +363,22 @@ def _extract_image_paths_from_output(stdout_text: str, ref_set: Set[Path]) -> Li
     """
     candidates: List[Path] = []
     seen: Set[Path] = set()
-    for match in _IMG_PATH_RE.findall(stdout_text or ""):
+    matches = _IMG_PATH_RE.findall(stdout_text or "")
+    for line in (stdout_text or "").splitlines():
+        try:
+            values = [json.loads(line)]
+        except ValueError:
+            continue
+        while values:
+            value = values.pop()
+            if isinstance(value, dict):
+                values.extend(value.values())
+            elif isinstance(value, list):
+                values.extend(value)
+            elif isinstance(value, str) and value.lower().endswith((".png", ".webp", ".jpg", ".jpeg")):
+                if Path(value).is_absolute():
+                    matches.append(value)
+    for match in matches:
         cleaned = match.rstrip(".,;:)]}")
         p = Path(cleaned)
         try:
@@ -381,6 +401,7 @@ def _harvest_new_image(
     ref_paths: Optional[List[Path]] = None,
     claimed_paths: Optional[Set[Path]] = None,
     claim_lock: Optional[threading.Lock] = None,
+    own_attempt_only: bool = False,
 ) -> bool:
     """
     Recover generated image for `dest_path` safely even under parallel execution:
@@ -413,6 +434,22 @@ def _harvest_new_image(
 
     # Priority 1: Race-free paths emitted in this subprocess's own stdout (prefer generated_images)
     from_stdout = _extract_image_paths_from_output(stdout_text, ref_set)
+    thread_dir = None
+    if own_attempt_only:
+        cache = _generated_images_dir()
+        for line in stdout_text.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict) or event.get("type") != "thread.started":
+                continue
+            thread_id = event.get("thread_id")
+            if isinstance(thread_id, str) and re.fullmatch(r"[a-zA-Z0-9_-]+", thread_id):
+                thread_dir = cache / thread_id
+                break
+        from_stdout = [p for p in from_stdout if p not in before and
+                       (p.is_relative_to(run_dir.resolve()) or p.is_relative_to(thread_dir or cache))]
     if from_stdout:
         from_stdout.sort(
             key=lambda p: ("generated_images" in p.parts, p.stat().st_mtime),
@@ -424,6 +461,11 @@ def _harvest_new_image(
     # Priority 2: Newly created file on disk not yet claimed by another worker
     after = _snapshot_candidate_images(run_dir)
     created = [p for p in (after - before) if p.exists() and p not in ref_set and _is_valid_image(p)]
+    if own_attempt_only:
+        created = [p for p in created if p.is_relative_to(run_dir.resolve()) or
+                   (thread_dir is not None and p.is_relative_to(thread_dir))]
+        if len(created) != 1:
+            return False
     if created:
         created.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         if _try_claim_and_save(created):
@@ -1000,13 +1042,22 @@ def _subscription_exec(db, root, prompt, refs, **options):
     if cfg.codex.image_mode != "subscription":
         raise ValueError("The two-stage engine requires subscription image mode")
     auth = check_codex_auth(cfg)
-    if not auth["logged_in"] or "chatgpt" not in auth["detail"].lower():
+    if not auth["logged_in"] or re.search(r"api[\s_-]*key", auth["detail"], re.I):
         raise RuntimeError("Codex needs an active ChatGPT subscription login for image generation")
+    if not re.search(r"chatgpt|oauth", auth["detail"], re.I):
+        # Some CLI builds only print "Logged in". Check the stored mode when available.
+        auth_file = _generated_images_dir().parent / "auth.json"
+        if auth_file.is_file():
+            account = json.loads(auth_file.read_text(encoding="utf-8"))
+            mode = str(account.get("auth_mode", "")).lower()
+            if re.fullmatch(r"api[\s_-]*key", mode) or (not mode and account.get("OPENAI_API_KEY") and not account.get("tokens")):
+                raise RuntimeError("API-key login cannot generate subscription images")
     proc = _run_codex_exec(auth["resolved_path"], cfg, prompt, refs, **options)
     with (root / "codex_events.log").open("a", encoding="utf-8") as log:
         log.write(proc.stdout + "\n" + proc.stderr + "\n")
     if proc.returncode:
-        raise RuntimeError(f"Codex exited with status {proc.returncode}; see codex_events.log")
+        raise subprocess.CalledProcessError(proc.returncode, "codex exec", output=proc.stdout)
+    return proc.stdout
 
 
 def _make_plan(db, root, char, refs, style, mock):
@@ -1056,13 +1107,18 @@ def _render_batch(panels, refs, stage, *, db, root, char, mock):
                   "Use only built-in subscription image generation. Preserve the character in the references. "
                   "No external API, placeholder art, watermarks or text bubbles. Save each PNG at its exact path.\n"
                   + json.dumps(tasks, ensure_ascii=False))
+        single = len(panels) == 1
+        before = _snapshot_candidate_images(stage) if single else set()
         try:
-            _subscription_exec(db, root, prompt, refs)
-        except (RuntimeError, subprocess.TimeoutExpired):
-            if not any(path.is_file() for path in out.values()):
-                raise
-            # A failed or timed-out batch can still have delivered a subset.
-            # The caller verifies every individual PNG before accepting it.
+            stdout = _subscription_exec(db, root, prompt, refs)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            stdout = exc.stdout or ""
+            if isinstance(stdout, bytes):
+                stdout = stdout.decode("utf-8", errors="replace")
+        if single:
+            target = out[panels[0].index]
+            if not target.is_file():
+                _harvest_new_image(stage, before, target, stdout_text=stdout, ref_paths=refs, own_attempt_only=True)
     return out
 
 
@@ -1081,6 +1137,17 @@ def _checked_output(path, stage):
     return path
 
 
+class _IncompleteSwap(RuntimeError):
+    """At least one new file is absent from both staging and its final location."""
+
+
+def _swap_stage(root, swap):
+    stage = child(root, swap["staging_dir"])
+    if stage.parent != child(root, ".staging"):
+        raise ValueError("Invalid swap staging directory")
+    return stage
+
+
 def _finish_swap(db, root, rid):
     """Replay the journal whether neither, one or both current files were replaced."""
     with db.connection() as conn:
@@ -1092,16 +1159,19 @@ def _finish_swap(db, root, rid):
             return
         i = swap["panel_index"]
         p = next(p for p in panels if p["panel_index"] == i)
-        stage = child(root, swap["staging_dir"])
+        stage = _swap_stage(root, swap)
+        replacements = []
         for field, filename, checksum in (("image_path", "new.png", "image_sha256"),
                                            ("thumb_path", "new.webp", "thumb_sha256")):
             target = child(root, swap[field])
             candidate = stage / filename
             if candidate.exists() and digest(candidate) == swap["record"][checksum]:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                candidate.replace(target)
+                replacements.append((candidate, target))
             elif not target.exists() or digest(target) != swap["record"][checksum]:
-                raise RuntimeError("Image swap cannot be verified")
+                raise _IncompleteSwap("Image swap cannot be verified")
+        for candidate, target in replacements:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            candidate.replace(target)
         history = json.loads(p["history_json"])
         if swap["history"]:
             history.append(swap["history"])
@@ -1120,17 +1190,73 @@ def _finish_swap(db, root, rid):
                      (dump_checkpoints(cp), swap["style"], int(bool(cp["cover"]["confirmed_version"])), rid))
         if i == 0 and not cp["cover"]["confirmed_version"]:
             conn.execute("UPDATE runs SET status='awaiting_cover_confirm' WHERE id=? AND published=0", (rid,))
-    if stage.exists():
-        stage.rmdir()
+    shutil.rmtree(stage, ignore_errors=True)
+
+
+def _rollback_swap(db, root, rid):
+    """Restore the database's committed version, keeping its archive until the commit succeeds."""
+    with db.connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        run, panels = snapshot(conn, rid)
+        cp = load_checkpoints(run["checkpoints_json"])
+        swap = cp["pending_swap"]
+        stage = _swap_stage(root, swap)
+        index = swap["panel_index"]
+        panel = next(p for p in panels if p["panel_index"] == index)
+        record = cp["cover"] if index == 0 else cp["panels"].get(str(index), {})
+        status = "failed"
+        if panel["image_path"]:
+            if record.get("version") != panel["version"] or panel["version"] != swap["old_version"]:
+                raise ValueError("Cannot verify the previous panel version")
+            stem = f"panel_{index:02d}" if index else "cover"
+            restore = []
+            for field, checksum, ext in (("image_path", "image_sha256", "png"),
+                                         ("thumb_path", "thumb_sha256", "webp")):
+                target = child(root, panel[field])
+                expected = record[checksum]
+                if target.is_file() and digest(target) == expected:
+                    continue
+                archive = child(root, f"previous/{stem}_{panel['version']}.{ext}")
+                if not archive.is_file() or digest(archive) != expected:
+                    raise ValueError("Neither current file nor archive matches the committed checksum")
+                restore.append((archive, target))
+            with tempfile.TemporaryDirectory(dir=root) as tmp:
+                for archive, target in restore:
+                    staged = Path(tmp) / archive.name
+                    shutil.copyfile(archive, staged)
+                    target.parent.mkdir(exist_ok=True, parents=True)
+                    staged.replace(target)
+            status = panel["status"]
+            if status not in ("mock", "generated"):
+                status = "mock" if run["engine"].endswith("mock") else "generated"
+        cp["pending_swap"] = None
+        stamp = timestamp(db)
+        conn.execute("UPDATE panels SET status=?,error=?,updated_at=? WHERE id=?",
+                     (status, "Interrupted image replacement rolled back", stamp, panel["id"]))
+        conn.execute("UPDATE runs SET checkpoints_json=?,artifacts_dirty=1,updated_at=? WHERE id=?",
+                     (dump_checkpoints(cp), stamp, rid))
+    shutil.rmtree(stage, ignore_errors=True)
 
 
 def reconcile_image_swaps(db):
     with db.connection() as conn:
-        runs = [r["id"] for r in conn.execute("SELECT id,checkpoints_json FROM runs")
-                if load_checkpoints(r["checkpoints_json"])["pending_swap"]]
-    for rid in runs:
-        with run_lock(db, rid, "images"):
-            _finish_swap(db, run_directory(db, rid), rid)
+        runs = conn.execute("SELECT id,checkpoints_json FROM runs").fetchall()
+    failed = []
+    for run in runs:
+        rid = run["id"]
+        try:
+            if not load_checkpoints(run["checkpoints_json"])["pending_swap"]:
+                continue
+            root = run_directory(db, rid)
+            with run_lock(db, rid, "images"):
+                try:
+                    _finish_swap(db, root, rid)
+                except _IncompleteSwap:
+                    _rollback_swap(db, root, rid)
+        except Exception:
+            logging.getLogger(__name__).exception("Image recovery needs attention for run %s", rid)
+            failed.append(rid)
+    return failed
 
 
 def _install_image(db, rid, row, source, refs, prompt, *, mock, style, confirm=False):
@@ -1335,18 +1461,25 @@ def generate_panels_from_cover(db, run_id, *, mock=False, progress_cb=None, batc
         state = "partial" if errors and completed else "failed" if errors else "completed"
         with db.connection() as conn:
             conn.execute("UPDATE runs SET status='composing',artifacts_dirty=1 WHERE id=?", (run_id,))
-        ArtifactRebuilder(db).rebuild_run(run_id)
+        artifacts = ArtifactRebuilder(db).rebuild_run(run_id)
         with db.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            dirty = conn.execute("SELECT artifacts_dirty FROM runs WHERE id=?", (run_id,)).fetchone()[0]
+            if state == "completed" and (artifacts.get("stale") or dirty):
+                state = "partial"
+                errors.append("Images are ready; artifact inputs changed during composition")
             conn.execute("UPDATE runs SET status=?, error=?, updated_at=? WHERE id=?",
                          (state, "\n".join(errors), timestamp(db), run_id))
         return _run_data(db, run_id)[0]
 
 
 def hide_for_redraw(conn, run, panel):
-    if run["published"]:
+    if run["published"] and panel["visibility"] != "hidden":
         scopes = {"public": ("public", "members"), "members": ("members",), "hidden": ()}[panel["visibility"]]
         invalidate_scopes(conn, run["id"], scopes)
         conn.execute("UPDATE panels SET visibility='hidden',scheduled_visibility='hidden' WHERE id=?", (panel["id"],))
+        return True
+    return False
 
 
 def redraw_single_panel(db, run_id, panel_index, *, prompt=None, ref_paths=None, style_preset=None,
@@ -1369,8 +1502,8 @@ def redraw_single_panel(db, run_id, panel_index, *, prompt=None, ref_paths=None,
             refs = [child(root, p) for p in names]
             if not all(p.is_file() for p in refs):
                 raise ValueError("Reference missing")
-            hide_for_redraw(conn, run, panel)
-        if run["published"]:
+            was_visible = hide_for_redraw(conn, run, panel)
+        if was_visible:
             ArtifactRebuilder(db).rebuild_run(run_id)
         char = _run_data(db, run_id)[2]
         spec = _panel_spec(panel)

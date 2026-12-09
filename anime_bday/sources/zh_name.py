@@ -51,7 +51,7 @@ def _http_get_json(url: str, timeout: int = 12) -> Dict[str, Any]:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _query_wikidata_zh_cn(query: str) -> Tuple[str, str]:
+def _query_wikidata_zh_cn(query: str, errors: list[Exception] | None = None) -> Tuple[str, str]:
     """
     Query Wikidata for Mainland China (`zh-cn`) label.
     Returns (zh_cn_name, zh_cn_desc).
@@ -96,12 +96,14 @@ def _query_wikidata_zh_cn(query: str) -> Tuple[str, str]:
                 if is_clean_zh_cn(val):
                     desc = (descs.get("zh-cn") or descs.get("zh-hans") or descs.get("zh") or {}).get("value", "")
                     return normalize_zh_cn(val), desc
-    except Exception:
+    except Exception as exc:
+        if errors is not None:
+            errors.append(exc)
         return "", ""
     return "", ""
 
 
-def _query_zhwiki_cn(query: str) -> str:
+def _query_zhwiki_cn(query: str, errors: list[Exception] | None = None) -> str:
     """Query zh.wikipedia with variant=zh-cn (MediaWiki Mainland China converter)."""
     if not query.strip():
         return ""
@@ -130,12 +132,15 @@ def _query_zhwiki_cn(query: str) -> str:
                 return normalize_zh_cn(cand)
         if is_clean_zh_cn(title):
             return normalize_zh_cn(title)
-    except Exception:
+    except Exception as exc:
+        if errors is not None:
+            errors.append(exc)
         return ""
     return ""
 
 
-def resolve_mainland_zh_name(character: CharacterInfo, allow_network: bool = True) -> CharacterInfo:
+def resolve_mainland_zh_name(character: CharacterInfo, allow_network: bool = True, *,
+                             errors: list[Exception] | None = None) -> CharacterInfo:
     """
     Guarantee Mainland China Simplified Chinese name (`character.name_zh`) as much as possible:
       1) Keep existing clean zh-cn name (normalized to Simplified Chinese)
@@ -160,7 +165,7 @@ def resolve_mainland_zh_name(character: CharacterInfo, allow_network: bool = Tru
 
         # Tier 2: Wikidata zh-cn
         for q in queries:
-            zh_name, zh_desc = _query_wikidata_zh_cn(q)
+            zh_name, zh_desc = _query_wikidata_zh_cn(q, errors)
             if is_clean_zh_cn(zh_name):
                 character.name_zh = zh_name
                 if zh_desc and not character.description_zh:
@@ -170,7 +175,7 @@ def resolve_mainland_zh_name(character: CharacterInfo, allow_network: bool = Tru
         # Tier 3: zh.wikipedia variant=zh-cn
         for q in queries[:2]:
             hint = f"{q} {character.series_title}".strip() if character.series_title else q
-            zh_name = _query_zhwiki_cn(hint)
+            zh_name = _query_zhwiki_cn(hint, errors)
             if is_clean_zh_cn(zh_name) and len(zh_name) <= 16:
                 character.name_zh = zh_name
                 return character

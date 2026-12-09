@@ -65,7 +65,7 @@ def _extract_zh_name(infobox: List[Dict[str, Any]]) -> str:
     return fallback_candidates[0] if fallback_candidates else ""
 
 
-def enrich_with_bangumi(character: CharacterInfo) -> CharacterInfo:
+def enrich_with_bangumi(character: CharacterInfo, *, errors: list[Exception] | None = None) -> CharacterInfo:
     """Enrich an AniList CharacterInfo with Mainland Chinese name, summary, and Bangumi portrait."""
     search_terms: List[str] = []
     if character.name_native:
@@ -103,7 +103,9 @@ def enrich_with_bangumi(character: CharacterInfo) -> CharacterInfo:
         if char_id:
             try:
                 detail = _bgm_request(BGM_CHAR_URL.format(char_id=char_id))
-            except Exception:
+            except Exception as exc:
+                if errors is not None:
+                    errors.append(exc)
                 detail = chosen
 
         zh_name = _extract_zh_name(detail.get("infobox") or [])
@@ -125,7 +127,9 @@ def enrich_with_bangumi(character: CharacterInfo) -> CharacterInfo:
 
         if char_id:
             character.bangumi_url = f"https://bgm.tv/character/{char_id}"
-    except Exception:
+    except Exception as exc:
+        if errors is not None:
+            errors.append(exc)
         return character
 
     return character

@@ -165,6 +165,9 @@ class Database:
         timestamp = now_tz(self.cfg.scheduler.timezone).isoformat()
         reason = "Service restarted during execution"
         with self.connection() as conn:
+            conn.execute("""UPDATE generation_requests SET status='approved',updated_at=?
+                         WHERE status='running' AND id IN (SELECT request_id FROM jobs WHERE status='running')""",
+                         (timestamp,))
             conn.execute(
                 "UPDATE jobs SET status='interrupted', error=?, finished_at=? WHERE status='running'",
                 (reason, timestamp),

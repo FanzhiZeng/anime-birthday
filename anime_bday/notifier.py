@@ -50,16 +50,17 @@ def _mail_message(entries, subscriber, site, sender, subject):
     plain = []
     attachments = []
     for index, item in enumerate(entries):
-        link = f"{site}/#/character/{item['character_id']}"
         title = html.escape(item["title"])
-        body.append(f'<h2><a href="{html.escape(link, quote=True)}">{title}</a></h2>')
+        link = f"{site}/#/character/{item['character_id']}" if site else ""
+        heading = f'<a href="{html.escape(link, quote=True)}">{title}</a>' if link else title
+        body.append(f'<h2>{heading}</h2>')
         body.append("<p>" + html.escape(item["description"]) + "</p><p>" + html.escape(item["copy"]) + "</p>")
         plain.append(f"{item['title']}\n{item['description']}\n{item['copy']}\n{link}")
         if item.get("thumb"):
             cid = f"thumb-{index}@anime-bday"
             body.append(f'<img src="cid:{cid}" alt="{title}" width="240">')
             attachments.append((cid, item["thumb"]))
-    if subscriber["unsubscribe_token"]:
+    if site and subscriber["unsubscribe_token"]:
         query = urllib.parse.urlencode({"token": subscriber["unsubscribe_token"]})
         url = f"{site}/api/unsubscribe?{query}"
         msg["List-Unsubscribe"] = f"<{url}>"
@@ -78,12 +79,22 @@ def _deliver(entries, subscribers, site, subject, channel, smtp_factory, http_po
     if not entries:
         return result
     if channel in ("webhook", "all"):
-        text = "\n\n".join(f"{e['title']}\n{e['copy']}\n{site}/#/character/{e['character_id']}" for e in entries)
+        text = "\n\n".join(f"{e['title']}\n{e['copy']}" + (f"\n{site}/#/character/{e['character_id']}" if site else "")
+                           for e in entries)
         _webhooks(text, http_post or _post, result)
     host = os.getenv("SMTP_HOST")
     if channel in ("email", "all") and host and subscribers:
+        sender = (os.getenv("SMTP_FROM") or "").strip() or (os.getenv("SMTP_USER") or "").strip()
+        if not sender:
+            log.warning("Set SMTP_FROM or SMTP_USER before sending email")
+            result["errors"].append("smtp_from_missing")
+            return result
+        if not site:
+            log.warning("Set notify.site_url for character and unsubscribe links")
+            if any(sub["unsubscribe_token"] for sub in subscribers):
+                result["errors"].append("site_url_missing")
+                return result
         port = int(os.getenv("SMTP_PORT") or 465)
-        sender = os.getenv("SMTP_FROM") or os.getenv("SMTP_USER")
         factory = smtp_factory or (smtplib.SMTP_SSL if port == 465 else smtplib.SMTP)
         try:
             with factory(host, port, timeout=15) as smtp:

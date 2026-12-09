@@ -246,8 +246,10 @@ def compose_adaptive_grid(images, *, output_clean, output_poster, output_clean_t
                 for _ in range(count):
                     entry = next(it)
                     with Image.open(entry["image_path"]) as src:
-                        with ImageOps.fit(src, (tile, tile), method=Image.Resampling.LANCZOS) as fitted:
-                            canvas.paste(fitted, (x, y))
+                        transparent = "A" in src.getbands() or "transparency" in src.info
+                        with src.convert("RGBA" if transparent else "RGB") as normalized:
+                            with ImageOps.fit(normalized, (tile, tile), method=Image.Resampling.LANCZOS) as fitted:
+                                canvas.paste(fitted, (x, y), fitted if transparent else None)
                     if poster:
                         draw.text((x, y + tile), f"{entry['time_label']}  {entry['title_zh']}", font=font, fill="white")
                     x += tile + gap
@@ -313,6 +315,12 @@ class ArtifactRebuilder:
         self.db = db
 
     def rebuild_run(self, run_id):
+        result = self._rebuild_once(run_id)
+        if result.get("stale"):
+            return self._rebuild_once(run_id)
+        return result
+
+    def _rebuild_once(self, run_id):
         db = self.db
         root = run_directory(db, run_id)
         root.mkdir(parents=True, exist_ok=True)
@@ -397,7 +405,8 @@ class ArtifactRebuilder:
                 conn.execute("BEGIN IMMEDIATE")
                 current, _, _, latest = _artifact_inputs(db, conn, run_id)
                 if sig != latest:
-                    raise RuntimeError("Artifact inputs changed during rebuild")
+                    conn.execute("UPDATE runs SET artifacts_dirty=1 WHERE id=?", (run_id,))
+                    return {"stale": True, "artifacts_dirty": 1}
                 for rel, path in staged.items():
                     dest = child(root, rel)
                     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -410,8 +419,8 @@ class ArtifactRebuilder:
                                                     (i["visibility"] == "public" or i["visibility"] == scope)
                                                     for i in items)
                 assignments = ", ".join(f"{k}=?" for k in pointers)
-                conn.execute(f"UPDATE runs SET {assignments}, checkpoints_json=?, artifacts_dirty=0 WHERE id=?",
-                             (*pointers.values(), dump_checkpoints(cp), run_id))
+                conn.execute(f"UPDATE runs SET {assignments}, checkpoints_json=?, artifacts_dirty=0, updated_at=? WHERE id=?",
+                             (*pointers.values(), dump_checkpoints(cp), record["verified_at"], run_id))
             live = set(pointers.values())
             for pattern in ("grids/grid_*", "thumbs/grid_*", "bundles/bundle_*"):
                 for path in root.glob(pattern):

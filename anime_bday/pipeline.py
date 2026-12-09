@@ -298,7 +298,7 @@ def _calendar_command(cfg, args):
             if args.character:
                 query = args.character.casefold()
                 with db.connection() as conn:
-                    gender = cfg.pipeline.preferred_gender
+                    gender = cfg.pipeline.preferred_gender.lower()
                     candidates = conn.execute("SELECT * FROM characters WHERE ?='any' OR lower(gender)=? "
                                               "ORDER BY favourites DESC,id", (gender, gender))
                     rows = [r for r in candidates if any(query in r[k].casefold()

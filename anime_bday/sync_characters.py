@@ -78,9 +78,13 @@ def ensure_character_zh_enriched(db, character_id, *, allow_network=True, mock=F
             return dict(row)
         char = character_info(row)
         online = allow_network and not mock
-        if online and db.cfg.sources.enable_bangumi_enrichment and not row["zh_enriched"]:
-            char = enrich_with_bangumi(char)
-        char = resolve_mainland_zh_name(char, allow_network=online)
+        errors = []
+        enriched = bool(row["zh_enriched"])
+        if not enriched:
+            if online and db.cfg.sources.enable_bangumi_enrichment:
+                char = enrich_with_bangumi(char, errors=errors)
+            char = resolve_mainland_zh_name(char, allow_network=online, errors=errors)
+            enriched = bool(char.name_zh) or (online and not errors)
         url = char.image_url or char.bangumi_image_url
         if url and not has_avatar and (avatar_downloader or online):
             raw = (avatar_downloader or _download_image_bytes)(url)
@@ -98,7 +102,7 @@ def ensure_character_zh_enriched(db, character_id, *, allow_network=True, mock=F
             conn.execute("""UPDATE characters SET name_zh=?,series_zh=?,description_zh=?,bangumi_url=?,
                             avatar_path=?,zh_enriched=?,zh_enriched_at=?,updated_at=? WHERE id=?""",
                          (char.name_zh, char.series_zh, char.description_zh, char.bangumi_url, avatar,
-                          int(bool(char.name_zh)), stamp if char.name_zh else None, stamp, character_id))
+                          int(enriched), (row["zh_enriched_at"] or stamp) if enriched else None, stamp, character_id))
             return dict(conn.execute("SELECT * FROM characters WHERE id=?", (character_id,)).fetchone())
 
 
