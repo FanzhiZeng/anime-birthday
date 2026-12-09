@@ -20,10 +20,11 @@ codex:
   binary: "codex"
   image_mode: "subscription"
   strategy: "per_panel"
+  batch_size: 3
   unset_openai_api_key: true
   model: ""
   sandbox: "workspace-write"
-  max_concurrency: 3
+  max_concurrency: 1
   stagger_seconds: 1.5
   panel_cooldown_seconds: 2
   timeout_seconds: 420
@@ -49,3 +50,18 @@ grid:
 web:
   host: "127.0.0.1"
   port: 8787
+  cookie_secure: false
+  session_days: 7
+
+scheduler:
+  timezone: "Asia/Shanghai"
+  enabled: true
+  lead_days: 1
+  run_time: "03:00"
+  top_z: 1
+  default_style_preset: "classic_cel"
+  auto_confirm_cover: true
+  notify_time: "08:00"
+
+notify:
+  site_url: ""  # Public gallery URL for notification links

@@ -1,6 +1,10 @@
-# Core runtime dependencies (already lightweight; stdlib handles HTTP & Web server)
+# Core runtime dependencies (keep in sync with pyproject.toml)
 Pillow>=10.0.0
 PyYAML>=6.0
+fastapi
+uvicorn[standard]
+python-multipart
+tzdata; sys_platform == 'win32'
 
 # Optional enhancements (the pipeline uses stdlib HTTP by default, so these are optional)
 # openai>=1.70.0

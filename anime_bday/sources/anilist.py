@@ -6,6 +6,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
+from itertools import islice
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -150,6 +151,19 @@ def _filter_by_gender(characters: List[CharacterInfo], preferred_gender: str) ->
     return matched if matched else characters
 
 
+def popular_characters(limit: int):
+    """Yield the first limit popularity-ranked entries before birthday filtering."""
+    for offset in range(0, limit, 50):
+        data = _post_graphql(QUERY_POPULAR_PAGE, {"page": offset // 50 + 1, "perPage": 50})
+        page = data["Page"]
+        for node in islice(page["characters"], limit - offset):
+            yield _parse_character(node)
+        if not page["pageInfo"]["hasNextPage"]:
+            break
+        if offset + 50 < limit:
+            time.sleep(0.35)
+
+
 class AniListClient:
     def __init__(self, cache_dir: Path, cache_ttl_days: int = 30, index_pages: int = 20) -> None:
         self.cache_dir = cache_dir
@@ -171,18 +185,8 @@ class AniListClient:
     def sync_popular_cache(self, max_pages: Optional[int] = None) -> List[Dict[str, Any]]:
         """Download top popular characters with birthdays into a local JSON cache."""
         pages = max_pages or self.index_pages
-        collected: List[Dict[str, Any]] = []
-        for page in range(1, pages + 1):
-            data = _post_graphql(QUERY_POPULAR_PAGE, {"page": page, "perPage": 50})
-            page_obj = data.get("Page") or {}
-            nodes = page_obj.get("characters") or []
-            for n in nodes:
-                dob = n.get("dateOfBirth") or {}
-                if dob.get("month") and dob.get("day"):
-                    collected.append(_parse_character(n).to_dict())
-            if not (page_obj.get("pageInfo") or {}).get("hasNextPage"):
-                break
-            time.sleep(0.35)
+        collected = [c.to_dict() for c in popular_characters(pages * 50)
+                     if c.birthday_month and c.birthday_day]
 
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         payload = {

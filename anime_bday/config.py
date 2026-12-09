@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict
+from zoneinfo import ZoneInfo
 
 import yaml
 
@@ -49,11 +51,12 @@ class SourceSettings:
 class CodexSettings:
     binary: str = "codex"
     image_mode: str = "subscription"  # "subscription" | "api_tool"
-    strategy: str = "per_panel"       # "per_panel" | "single_session"
+    strategy: str = "per_panel"
+    batch_size: int = 3
     unset_openai_api_key: bool = True
     model: str = ""
     sandbox: str = "workspace-write"
-    max_concurrency: int = 3
+    max_concurrency: int = 1
     stagger_seconds: float = 1.5
     panel_cooldown_seconds: int = 2
     timeout_seconds: int = 420
@@ -85,6 +88,37 @@ class GridSettings:
 class WebSettings:
     host: str = "127.0.0.1"
     port: int = 8787
+    cookie_secure: bool = False
+    session_days: int = 7
+
+    @property
+    def cookie_name(self) -> str:
+        return "__Host-session" if self.cookie_secure else "bday_session"
+
+
+@dataclass
+class SchedulerSettings:
+    timezone: str = "Asia/Shanghai"
+    enabled: bool = True
+    lead_days: int = 1
+    run_time: str = "03:00"
+    top_z: int = 1
+    default_style_preset: str = "classic_cel"
+    auto_confirm_cover: bool = True
+    notify_time: str = "08:00"
+
+
+@dataclass
+class NotifySettings:
+    site_url: str = ""
+
+
+def now_tz(timezone: str = "Asia/Shanghai") -> datetime:
+    return datetime.now(ZoneInfo(timezone))
+
+
+def today_tz(timezone: str = "Asia/Shanghai") -> date:
+    return now_tz(timezone).date()
 
 
 @dataclass
@@ -96,6 +130,8 @@ class AppConfig:
     gpt_image: GptImageSettings = field(default_factory=GptImageSettings)
     grid: GridSettings = field(default_factory=GridSettings)
     web: WebSettings = field(default_factory=WebSettings)
+    scheduler: SchedulerSettings = field(default_factory=SchedulerSettings)
+    notify: NotifySettings = field(default_factory=NotifySettings)
 
     @property
     def data_path(self) -> Path:
@@ -156,4 +192,14 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         _merge_dataclass(cfg.gpt_image, raw.get("gpt_image", {}))
         _merge_dataclass(cfg.grid, raw.get("grid", {}))
         _merge_dataclass(cfg.web, raw.get("web", {}))
+        _merge_dataclass(cfg.scheduler, raw.get("scheduler", {}))
+        _merge_dataclass(cfg.notify, raw.get("notify", {}))
+    secure = os.environ.get("WEB_COOKIE_SECURE", "").strip().lower()
+    if secure:
+        if secure not in {"true", "false", "1", "0"}:
+            raise ValueError("WEB_COOKIE_SECURE must be true or false")
+        cfg.web.cookie_secure = secure in {"true", "1"}
+    ZoneInfo(cfg.scheduler.timezone)
+    if cfg.web.session_days < 1:
+        raise ValueError("web.session_days must be positive")
     return cfg

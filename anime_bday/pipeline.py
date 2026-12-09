@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from anime_bday.codex_runner import ProgressCallback, check_codex_auth, run_codex_core, run_direct_generation
-from anime_bday.config import AppConfig, load_config
+from anime_bday.config import AppConfig, load_config, now_tz, today_tz
 from anime_bday.grid_composer import compose_nine_grids, create_download_bundle
 from anime_bday.models import CharacterInfo, RunManifest
 from anime_bday.sources.anilist import AniListClient
@@ -25,8 +25,8 @@ def _emit(cb: ProgressCallback, **payload: Any) -> None:
             pass
 
 
-def parse_target_date(raw: Optional[str]) -> Tuple[date, bool]:
-    today = date.today()
+def parse_target_date(raw: Optional[str], timezone: str = "Asia/Shanghai") -> Tuple[date, bool]:
+    today = today_tz(timezone)
     if not raw or raw.lower() == "today":
         return today, True
     raw = raw.strip()
@@ -102,7 +102,7 @@ def run_pipeline(
     progress_cb: ProgressCallback = None,
 ) -> RunManifest:
     cfg = cfg or load_config()
-    target_dt, is_today = parse_target_date(target_date_str)
+    target_dt, is_today = parse_target_date(target_date_str, cfg.scheduler.timezone)
     date_str = target_dt.isoformat()
     mmdd = f"{target_dt.month:02d}-{target_dt.day:02d}"
 
@@ -220,7 +220,7 @@ def run_pipeline(
         birthday_mmdd=mmdd,
         engine=f"{engine}-mock" if mock else engine,
         status=status,
-        created_at=datetime.now().isoformat(timespec="seconds"),
+        created_at=now_tz(cfg.scheduler.timezone).isoformat(timespec="seconds"),
         character=character.to_dict(),
         references=[r.to_dict() for r in references],
         panels=[p.to_dict() for p in panels],
@@ -290,7 +290,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.list_today:
-        target_dt, is_today = parse_target_date(args.date)
+        target_dt, is_today = parse_target_date(args.date, cfg.scheduler.timezone)
         chars = fetch_candidates(
             cfg=cfg,
             target_dt=target_dt,

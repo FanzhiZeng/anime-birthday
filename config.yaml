@@ -32,16 +32,17 @@ codex:
   image_mode: "subscription"
   # 订阅模式执行策略:
   #   "per_panel"      - (推荐云服务器) 先规划 9 宫格分镜，再逐张触发 $imagegen；支持断点续跑与限流间隔，不怕中途失败
-  #   "single_session" - 单次长会话内规划并连续生成 9 张图（缺失格会自动补齐）
+  #   "batch_session" - v1.0 分批生成，缺格单独补齐
   strategy: "per_panel"
+  batch_size: 3
   # 订阅模式下强制屏蔽子进程中的 OPENAI_API_KEY，确保 100% 走 ChatGPT 订阅额度而不误扣 API 费用
   unset_openai_api_key: true
   # 可选：指定 Codex 模型（留空使用 Codex 默认账号模型）
   model: ""
   # Codex 沙箱权限：subscription 模式只需写入当前工作区（workspace-write）即可安全运行
   sandbox: "workspace-write"
-  # 并行生图并发数（推荐 3~4；既大幅提速又不易触发 Plus 瞬时并发限流）
-  max_concurrency: 3
+  # 1 核 2 GB 环境默认同一时间生成一格
+  max_concurrency: 1
   # 并行任务错峰启动间隔（秒）
   stagger_seconds: 1.5
   # 失败重试等待秒数
@@ -74,3 +75,18 @@ web:
   # 云服务器建议用 127.0.0.1 配合 Caddy/Nginx 反代，或按需改为 0.0.0.0
   host: "127.0.0.1"
   port: 8787
+  cookie_secure: false
+  session_days: 7
+
+scheduler:
+  timezone: "Asia/Shanghai"
+  enabled: true
+  lead_days: 1
+  run_time: "03:00"
+  top_z: 1
+  default_style_preset: "classic_cel"
+  auto_confirm_cover: true
+  notify_time: "08:00"
+
+notify:
+  site_url: ""  # Public gallery URL for notification links

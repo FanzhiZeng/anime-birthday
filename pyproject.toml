@@ -7,6 +7,10 @@ requires-python = ">=3.10"
 dependencies = [
     "pillow>=10.0.0",
     "pyyaml>=6.0",
+    "fastapi",
+    "uvicorn[standard]",
+    "python-multipart",
+    "tzdata; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
@@ -17,6 +21,8 @@ openai-sdk = ["openai>=1.70.0"]
 anime-bday = "anime_bday.pipeline:main"
 anime-bday-web = "anime_bday.web.server:main"
 anime-bday-image = "anime_bday.tools.gpt_image_tool:main"
+anime-bday-admin = "anime_bday.auth:main"
+anime-bday-sync = "anime_bday.sync_characters:main"
 
 [build-system]
 requires = ["hatchling"]
