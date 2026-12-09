@@ -146,6 +146,6 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(len(PRESETS), 6)
         self.assertEqual(get_preset().id, "classic_cel")
         for style in PRESETS.values():
-            self.assertIn(style.summary_zh, style.apply("birthday"))
+            self.assertIn(style.prompt_en, style.apply("birthday"))
         with self.assertRaises(ValueError):
             get_preset("missing")

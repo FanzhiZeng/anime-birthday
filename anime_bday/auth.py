@@ -64,7 +64,7 @@ def _digest(token: str) -> str:
 
 
 def login(conn: sqlite3.Connection, username: str, password: str, now: datetime, days: int) -> str | None:
-    user = conn.execute("SELECT * FROM users WHERE username=? AND is_active=1", (username,)).fetchone()
+    user = conn.execute("SELECT * FROM users WHERE username=? AND is_active=1", (username.strip(),)).fetchone()
     if not user or not verify_password(password, user["password_hash"]):
         return None
     token = secrets.token_urlsafe(32)
@@ -75,17 +75,22 @@ def login(conn: sqlite3.Connection, username: str, password: str, now: datetime,
     return token
 
 
-def session_user(conn: sqlite3.Connection, token: str, now: datetime) -> sqlite3.Row | None:
+def session_user(conn: sqlite3.Connection, token: str, now: datetime, *, touch: bool = True) -> sqlite3.Row | None:
     key = _digest(token)
     user = conn.execute(
         """SELECT u.id,u.username,u.role FROM sessions s JOIN users u ON u.id=s.user_id
            WHERE s.token=? AND u.is_active=1 AND julianday(s.expires_at)>julianday(?)""",
         (key, now.isoformat()),
     ).fetchone()
-    if user:
-        conn.execute("UPDATE sessions SET last_seen_at=? WHERE token=?", (now.isoformat(), key))
-    else:
-        conn.execute("DELETE FROM sessions WHERE token=?", (key,))
+    if not touch:
+        return user
+    seen = conn.execute("SELECT last_seen_at FROM sessions WHERE token=?", (key,)).fetchone()
+    if seen is not None:
+        if user is None:
+            conn.execute("DELETE FROM sessions WHERE token=?", (key,))
+        elif now - datetime.fromisoformat(seen[0]) >= timedelta(minutes=5):
+            conn.execute("UPDATE sessions SET last_seen_at=? WHERE token=? AND last_seen_at=?",
+                         (now.isoformat(), key, seen[0]))
     return user
 
 

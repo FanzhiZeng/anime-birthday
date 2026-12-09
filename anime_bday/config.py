@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -8,6 +9,8 @@ from typing import Any, Dict
 from zoneinfo import ZoneInfo
 
 import yaml
+
+from anime_bday.presets import PRESETS
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -180,6 +183,33 @@ def _merge_dataclass(instance: Any, overrides: Dict[str, Any]) -> None:
             setattr(instance, key, value)
 
 
+def _validate_config(cfg: AppConfig) -> None:
+    if cfg.codex.strategy not in ("per_panel", "batch_session"):
+        raise ValueError("codex.strategy must be per_panel or batch_session")
+    if cfg.codex.image_mode not in ("subscription", "api_tool"):
+        raise ValueError("codex.image_mode must be subscription or api_tool")
+    for key, value in (("codex.batch_size", cfg.codex.batch_size),
+                       ("codex.max_concurrency", cfg.codex.max_concurrency),
+                       ("web.session_days", cfg.web.session_days)):
+        if type(value) is not int or value < 1:
+            raise ValueError(f"{key} must be a positive integer")
+    s = cfg.scheduler
+    if type(s.lead_days) is not int or not 0 <= s.lead_days <= 14:
+        raise ValueError("scheduler.lead_days must be an integer from 0 to 14")
+    if type(s.top_z) is not int or not 1 <= s.top_z <= 10:
+        raise ValueError("scheduler.top_z must be an integer from 1 to 10")
+    for key in ("run_time", "notify_time"):
+        value = getattr(s, key)
+        if not isinstance(value, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
+            raise ValueError(f"scheduler.{key} must be an HH:MM string")
+    if not isinstance(s.default_style_preset, str) or s.default_style_preset not in PRESETS:
+        raise ValueError("Unknown scheduler.default_style_preset")
+    try:
+        ZoneInfo(s.timezone)
+    except (TypeError, ValueError, KeyError) as exc:
+        raise ValueError(f"Invalid scheduler.timezone: {s.timezone}") from exc
+
+
 def load_config(config_path: Path | None = None) -> AppConfig:
     load_dotenv()
     cfg = AppConfig()
@@ -199,7 +229,5 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         if secure not in {"true", "false", "1", "0"}:
             raise ValueError("WEB_COOKIE_SECURE must be true or false")
         cfg.web.cookie_secure = secure in {"true", "1"}
-    ZoneInfo(cfg.scheduler.timezone)
-    if cfg.web.session_days < 1:
-        raise ValueError("web.session_days must be positive")
+    _validate_config(cfg)
     return cfg

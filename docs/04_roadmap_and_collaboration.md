@@ -117,6 +117,7 @@ M1 合并后，可将后端核心拆为完全不重叠的两条轨道，由 **An
 - **改动文件**：`anime_bday/web/app.py`、`anime_bday/web/deps.py`、`anime_bday/web/routes_public.py`、`anime_bday/web/routes_member.py`、`anime_bday/web/routes_admin.py`、`anime_bday/web/server.py`、`tests/test_web_api_e2e.py`。
 - **关键交付**：
   - 完整实现 `docs/03` 中全部 REST API 与媒体安全流；
+  - 在 `POST /api/auth/login` 调用 scrypt 前限制验证并发和登录尝试频率，按 1 核 2 GB 的内存预算验收；
   - 启用安全响应头、`__Host-session`/`bday_session` Cookie、登出 `Clear-Site-Data`、Fetch Metadata 中间件；
   - 升级 `anime-bday-web` 入口为单 Worker Uvicorn，支持原有 `--host`/`--port` 参数。
 - **验收门禁**：`test_web_api_e2e.py` 全绿，重点验证：

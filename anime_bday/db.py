@@ -1,14 +1,105 @@
 """SQLite storage shared by the CLI, web service and background workers."""
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from queue import Empty, Full, LifoQueue
+from typing import Any
+
+from PIL import Image
 
 from anime_bday.config import AppConfig, now_tz
+
+
+def default_checkpoints() -> dict:
+    return {
+        "schema_version": 1,
+        "profile_refs": {"verified": False, "refs_sha256": "", "updated_at": None},
+        "storyboard": {"verified": False, "input_fingerprint": "", "updated_at": None},
+        "cover": {"verified": False, "version": 0, "image_sha256": "", "thumb_sha256": "",
+                  "confirmed_version": 0},
+        "panels": {},
+        "artifacts": {"input_signature": "", "public_count": 0, "members_count": 0,
+                      "public_grid_hash": "", "members_grid_hash": "", "members_zip_hash": "",
+                      "admin_zip_hash": "", "verified_at": None},
+        "pending_swap": None,
+    }
+
+
+def load_checkpoints(raw: str) -> dict:
+    data = json.loads(raw)
+    if not isinstance(data, dict) or data.get("schema_version", 1) != 1:
+        raise ValueError("Unsupported checkpoints_json format")
+    result = default_checkpoints()
+    for name, value in data.items():
+        if name not in result:
+            raise ValueError(f"Unknown checkpoint section: {name}")
+        if isinstance(result[name], dict):
+            if not isinstance(value, dict):
+                raise ValueError(f"Expected a checkpoint object for {name}")
+            result[name].update(value)
+        else:
+            result[name] = value
+    return result
+
+
+def _canonical_json(data: dict) -> str:
+    return json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def dump_checkpoints(data: dict) -> str:
+    return _canonical_json(data)
+
+
+def compute_publication_revision(run_row: sqlite3.Row | Mapping[str, Any],
+                                 panel_rows: Iterable[sqlite3.Row | Mapping[str, Any]]) -> str:
+    checkpoints = load_checkpoints(run_row["checkpoints_json"])
+    data = {key: run_row[key] for key in ("style_preset", "theme_summary_zh", "social_copy_zh")}
+    data.update(run_id=run_row["id"], include_cover_in_grid=int(run_row["include_cover_in_grid"]), panels=[])
+    for row in sorted(panel_rows, key=lambda panel: panel["panel_index"]):
+        index = row["panel_index"]
+        record = checkpoints["cover"] if index == 0 else checkpoints["panels"].get(str(index), {})
+        data["panels"].append({"index": index, "version": row["version"], "status": row["status"],
+                               "scheduled_visibility": row["scheduled_visibility"],
+                               "image_sha256": record.get("image_sha256", "")})
+    return hashlib.sha256(_canonical_json(data).encode()).hexdigest()[:16]
+
+
+def _has_committed_image(runs_dir: Path, panel: sqlite3.Row) -> bool:
+    """Only restore a readable current image belonging to the committed panel version."""
+    if not panel["image_path"]:
+        return False
+    root = runs_dir.resolve()
+    try:
+        run_dir = (root / panel["run_id"]).resolve()
+        image = (run_dir / panel["image_path"]).resolve()
+        if run_dir.parent != root or not image.is_relative_to(run_dir):
+            return False
+        checkpoints = load_checkpoints(panel["checkpoints_json"])
+        index = panel["panel_index"]
+        record = checkpoints["cover"] if index == 0 else checkpoints["panels"].get(str(index), {})
+        digest = record.get("image_sha256")
+        swap = checkpoints["pending_swap"]
+        if swap and swap["panel_index"] == index and not digest:
+            return False
+        with image.open("rb") as stream:
+            if digest:
+                actual = hashlib.sha256()
+                for block in iter(lambda: stream.read(65536), b""):
+                    actual.update(block)
+                if actual.hexdigest()[:16] != digest or record["version"] != panel["version"]:
+                    return False
+                stream.seek(0)
+            with Image.open(stream, formats=["PNG"]) as png:
+                png.verify()
+        return True
+    except (OSError, ValueError, KeyError, SyntaxError, Image.DecompressionBombError):
+        return False
 
 
 class Database:
@@ -42,11 +133,15 @@ class Database:
         try:
             with conn:
                 yield conn
-        finally:
-            try:
-                self._idle.put_nowait(conn)
-            except Full:
-                conn.close()
+            if conn.in_transaction:
+                raise RuntimeError("SQLite checkout ended with an open transaction")
+        except BaseException:
+            conn.close()
+            raise
+        try:
+            self._idle.put_nowait(conn)
+        except Full:
+            conn.close()
 
     def initialize(self) -> None:
         from anime_bday.auth import bootstrap_admin
@@ -55,6 +150,7 @@ class Database:
         settings = asdict(self.cfg.scheduler)
         settings["updated_at"] = now_tz(settings["timezone"]).isoformat()
         with self.connection() as conn:
+            # connection() commits schema creation and initial settings/accounts together.
             conn.executescript("BEGIN IMMEDIATE;\n" + schema)
             keys = ", ".join(settings)
             values = ", ".join(":" + name for name in settings)
@@ -77,6 +173,17 @@ class Database:
                 "UPDATE runs SET status='interrupted', error=?, updated_at=? "
                 "WHERE status IN ('planning','generating','composing')", (reason, timestamp),
             )
+            panels = conn.execute(
+                "SELECT p.*, r.checkpoints_json, r.engine FROM panels p JOIN runs r ON r.id=p.run_id "
+                "WHERE p.status='running'"
+            ).fetchall()
+            for panel in panels:
+                restored = _has_committed_image(self.cfg.data_path / "runs", panel)
+                status = "failed"
+                if restored:
+                    status = "mock" if panel["engine"].endswith("mock") else "generated"
+                conn.execute("UPDATE panels SET status=?, error=?, updated_at=? WHERE id=?",
+                             (status, reason, timestamp, panel["id"]))
 
     def birthdays(self, mmdd: str, gender: str | None = None) -> list[sqlite3.Row]:
         preferred = self.cfg.pipeline.preferred_gender if gender is None else gender

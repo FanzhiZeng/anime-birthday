@@ -6,6 +6,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 from itertools import islice
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -151,17 +152,47 @@ def _filter_by_gender(characters: List[CharacterInfo], preferred_gender: str) ->
     return matched if matched else characters
 
 
+def _retry_delay(header: str | None, attempt: int) -> float:
+    if header:
+        try:
+            return max(0, int(header))
+        except ValueError:
+            try:
+                return max(0, parsedate_to_datetime(header).timestamp() - time.time())
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
+    return 2 ** attempt
+
+
+def _popular_page(number: int) -> Dict[str, Any]:
+    for attempt in range(4):
+        try:
+            return _post_graphql(QUERY_POPULAR_PAGE, {"page": number, "perPage": 50})["Page"]
+        except urllib.error.HTTPError as exc:
+            if attempt == 3 or exc.code not in (429, 500, 502, 503, 504):
+                raise
+            delay = _retry_delay(exc.headers.get("Retry-After") if exc.headers else None, attempt)
+            if delay > 300:
+                raise  # End this scan rather than retry before the server permits it.
+            exc.close()
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if attempt == 3:
+                raise
+            delay = 2 ** attempt
+        time.sleep(delay)
+    raise AssertionError("Unreachable retry state")
+
+
 def popular_characters(limit: int):
     """Yield the first limit popularity-ranked entries before birthday filtering."""
     for offset in range(0, limit, 50):
-        data = _post_graphql(QUERY_POPULAR_PAGE, {"page": offset // 50 + 1, "perPage": 50})
-        page = data["Page"]
+        page = _popular_page(offset // 50 + 1)
         for node in islice(page["characters"], limit - offset):
             yield _parse_character(node)
         if not page["pageInfo"]["hasNextPage"]:
             break
         if offset + 50 < limit:
-            time.sleep(0.35)
+            time.sleep(0.7)
 
 
 class AniListClient:
