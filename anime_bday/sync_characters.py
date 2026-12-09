@@ -3,9 +3,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import io
+import logging
+import time
+import tempfile
 from collections.abc import Iterable
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
+
+from PIL import Image
 
 from anime_bday.config import load_config, now_tz, today_tz
 from anime_bday.db import Database
@@ -13,6 +19,9 @@ from anime_bday.models import CharacterInfo
 from anime_bday.sources.anilist import popular_characters
 from anime_bday.sources.mock_data import get_mock_birthday_characters
 from anime_bday.sources.zh_name import resolve_mainland_zh_name
+from anime_bday.sources.bangumi import enrich_with_bangumi
+from anime_bday.sources.references import _download_image_bytes
+from anime_bday.run_store import character_info, child, run_lock, timestamp
 
 
 def sync_index(db: Database, candidates: Iterable[CharacterInfo]) -> dict[str, int]:
@@ -57,14 +66,75 @@ def sync_index(db: Database, candidates: Iterable[CharacterInfo]) -> dict[str, i
     return {"scanned": scanned, "matched": len(rows), "covered_days": covered, "total_days": 366}
 
 
+def ensure_character_zh_enriched(db, character_id, *, allow_network=True, mock=False, avatar_downloader=None):
+    with run_lock(db, character_id, "enrich"):
+        with db.connection() as conn:
+            row = conn.execute("SELECT * FROM characters WHERE id=?", (character_id,)).fetchone()
+        if row is None:
+            raise ValueError("Unknown character")
+        avatar = row["avatar_path"]
+        has_avatar = bool(avatar and child(db.cfg.data_path, avatar).is_file())
+        if row["zh_enriched"] and (has_avatar or not row["avatar_url"]):
+            return dict(row)
+        char = character_info(row)
+        online = allow_network and not mock
+        if online and db.cfg.sources.enable_bangumi_enrichment and not row["zh_enriched"]:
+            char = enrich_with_bangumi(char)
+        char = resolve_mainland_zh_name(char, allow_network=online)
+        url = char.image_url or char.bangumi_image_url
+        if url and not has_avatar and (avatar_downloader or online):
+            raw = (avatar_downloader or _download_image_bytes)(url)
+            avatar = f"avatars/anilist_{row['anilist_id']}.webp"
+            target = child(db.cfg.data_path, avatar)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+                staged = Path(tmp) / "avatar.webp"
+                with Image.open(io.BytesIO(raw)) as img:
+                    img.thumbnail((256, 256), Image.Resampling.LANCZOS)
+                    img.convert("RGB").save(staged, "WEBP")
+                staged.replace(target)
+        stamp = timestamp(db)
+        with db.connection() as conn:
+            conn.execute("""UPDATE characters SET name_zh=?,series_zh=?,description_zh=?,bangumi_url=?,
+                            avatar_path=?,zh_enriched=?,zh_enriched_at=?,updated_at=? WHERE id=?""",
+                         (char.name_zh, char.series_zh, char.description_zh, char.bangumi_url, avatar,
+                          int(bool(char.name_zh)), stamp if char.name_zh else None, stamp, character_id))
+            return dict(conn.execute("SELECT * FROM characters WHERE id=?", (character_id,)).fetchone())
+
+
+def enrich_upcoming_characters(db, *, days=30, today=None, allow_network=True, mock=False):
+    if not 0 <= days <= 366:
+        raise ValueError("days must be in 0..366")
+    today = today or today_tz(db.cfg.scheduler.timezone)
+    enriched = 0
+    errors = []
+    for offset in range(days):
+        for row in db.birthdays((today + timedelta(days=offset)).strftime("%m-%d")):
+            if row["zh_enriched"] and (not row["avatar_url"] or
+                    (row["avatar_path"] and child(db.cfg.data_path, row["avatar_path"]).is_file())):
+                continue
+            try:
+                result = ensure_character_zh_enriched(db, row["id"], allow_network=allow_network, mock=mock)
+                enriched += result["zh_enriched"]
+            except OSError:
+                errors.append(row["id"])
+                logging.getLogger(__name__).warning("Enrichment failed for character %s", row["id"])
+            if allow_network and not mock:
+                time.sleep(1)
+    return {"enriched": enriched, "failed_character_ids": errors}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="同步 AniList 热门角色生日索引")
     parser.add_argument("--config", type=Path)
     parser.add_argument("--limit", type=int, default=4000)
+    parser.add_argument("--enrich-days", type=int, default=30)
     parser.add_argument("--mock", action="store_true", help="使用独立 mock 数据目录进行离线同步")
     args = parser.parse_args(argv)
     if args.limit < 1:
         parser.error("--limit must be positive")
+    if not 0 <= args.enrich_days <= 366:
+        parser.error("--enrich-days must be in 0..366")
     cfg = load_config(args.config)
     if args.mock:
         cfg.pipeline.data_dir = str(cfg.data_path / "_mock")
@@ -77,7 +147,9 @@ def main(argv: list[str] | None = None) -> int:
     db = Database(cfg)
     try:
         db.initialize()
-        print(json.dumps(sync_index(db, candidates), ensure_ascii=False))
+        result = sync_index(db, candidates)
+        result.update(enrich_upcoming_characters(db, days=args.enrich_days, mock=args.mock))
+        print(json.dumps(result, ensure_ascii=False))
     finally:
         db.close()
     return 0

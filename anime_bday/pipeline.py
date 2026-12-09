@@ -1,14 +1,21 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
+import time
 from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from anime_bday.codex_runner import ProgressCallback, check_codex_auth, run_codex_core, run_direct_generation
 from anime_bday.config import AppConfig, load_config, now_tz, today_tz
-from anime_bday.grid_composer import compose_nine_grids, create_download_bundle
+from anime_bday.db import Database, dump_checkpoints, load_checkpoints
+from anime_bday.presets import PRESETS
+from anime_bday.run_store import create_run, run_directory, snapshot
+from anime_bday.scheduler import SchedulerService
+from anime_bday.sync_characters import ensure_character_zh_enriched, sync_index
+from anime_bday.grid_composer import ArtifactRebuilder, compose_nine_grids, create_download_bundle
 from anime_bday.models import CharacterInfo, RunManifest
 from anime_bday.sources.anilist import AniListClient
 from anime_bday.sources.bangumi import enrich_with_bangumi
@@ -102,6 +109,8 @@ def run_pipeline(
     progress_cb: ProgressCallback = None,
 ) -> RunManifest:
     cfg = cfg or load_config()
+    if not mock and (engine_override or cfg.pipeline.engine) == "direct" and cfg.codex.image_mode != "api_tool":
+        raise ValueError("Direct generation requires explicit api_tool configuration")
     target_dt, is_today = parse_target_date(target_date_str, cfg.scheduler.timezone)
     date_str = target_dt.isoformat()
     mmdd = f"{target_dt.month:02d}-{target_dt.day:02d}"
@@ -253,6 +262,96 @@ def run_pipeline(
     return manifest
 
 
+def _calendar_command(cfg, args):
+    cfg = copy.deepcopy(cfg)
+    if args.mock:
+        cfg.pipeline.data_dir = str(cfg.data_path / "_mock")
+    if args.gender:
+        cfg.pipeline.preferred_gender = args.gender
+    if args.concurrency is not None:
+        if args.concurrency < 1:
+            raise ValueError("concurrency must be positive")
+        cfg.codex.max_concurrency = args.concurrency
+    db = Database(cfg)
+    service = SchedulerService(db, mock=args.mock)
+    try:
+        db.initialize()
+        if args.scheduler:
+            service.start()
+            try:
+                while True:
+                    time.sleep(30)
+            except KeyboardInterrupt:
+                return 0
+            finally:
+                service.stop()
+        service.startup_reconcile()
+        target, _ = parse_target_date(args.date, cfg.scheduler.timezone)
+        rid = args.run_id
+        if not rid:
+            if args.mock:
+                candidates = get_mock_birthday_characters(target.month, target.day)
+                for c in candidates:
+                    c.character_id = c.character_id.removeprefix("mock-")
+                sync_index(db, candidates)
+            rows = db.birthdays(target.strftime("%m-%d"))
+            if args.character:
+                query = args.character.casefold()
+                with db.connection() as conn:
+                    gender = cfg.pipeline.preferred_gender
+                    candidates = conn.execute("SELECT * FROM characters WHERE ?='any' OR lower(gender)=? "
+                                              "ORDER BY favourites DESC,id", (gender, gender))
+                    rows = [r for r in candidates if any(query in r[k].casefold()
+                            for k in ("name_full", "name_native", "name_zh"))]
+            if args.list_today:
+                print(json.dumps([dict(r) for r in rows], ensure_ascii=False, indent=2))
+                return 0
+            if not 1 <= args.pick <= len(rows):
+                raise ValueError("No matching birthday candidate; synchronize the calendar with anime-bday-sync first")
+            selected = ensure_character_zh_enriched(db, rows[args.pick-1]["id"], mock=args.mock)
+            with db.connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute("""SELECT id FROM runs WHERE character_id=? AND date_str=? AND mode=?
+                                         AND style_preset=? ORDER BY created_at DESC LIMIT 1""",
+                                       (selected["id"], target.isoformat(), args.mode, args.style)).fetchone()
+                rid = existing[0] if existing and not args.no_resume else create_run(
+                    conn, selected, target, mode=args.mode, style=args.style,
+                    now=now_tz(cfg.scheduler.timezone), mock=args.mock)
+        with db.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run, panels = snapshot(conn, rid)
+            if args.confirm_cover:
+                if run["status"] != "awaiting_cover_confirm":
+                    raise ValueError("Run is not awaiting cover confirmation")
+                cp = load_checkpoints(run["checkpoints_json"])
+                cp["cover"]["confirmed_version"] = panels[0]["version"]
+                conn.execute("UPDATE runs SET cover_confirmed=1,checkpoints_json=? WHERE id=?",
+                             (dump_checkpoints(cp), rid))
+            elif run["status"] == "awaiting_cover_confirm":
+                print(f"{rid}: awaiting_cover_confirm")
+                return 0
+        if run["published"]:
+            ArtifactRebuilder(db).rebuild_run(rid)
+        else:
+            job_id = service.enqueue_job("generate_full", run_id=rid)
+            while True:
+                service.run_next_job()
+                with db.connection() as conn:
+                    job = conn.execute("SELECT status,error FROM jobs WHERE id=?", (job_id,)).fetchone()
+                if job["status"] == "completed":
+                    break
+                if job["status"] not in ("queued", "running"):
+                    raise RuntimeError(job["error"] or job["status"])
+                time.sleep(0.25)
+        with db.connection() as conn:
+            run, _ = snapshot(conn, rid)
+        print(json.dumps({"run_id": rid, "status": run["status"], "published": bool(run["published"]),
+                          "directory": str(run_directory(db, rid))}, ensure_ascii=False))
+        return 0
+    finally:
+        db.close()
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Anime Birthday 9-Grid Pipeline (AniList/Bangumi + Codex Subscription + Parallel ImageGen)"
@@ -271,7 +370,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--sync-cache", action="store_true", help="同步 AniList 热门角色生日索引到本地缓存")
     parser.add_argument("--config", default=None, help="自定义 config.yaml 路径")
 
+    parser.add_argument("--mode", choices=("auto","manual"), default="auto")
+    parser.add_argument("--style", choices=tuple(PRESETS), default="classic_cel")
+    parser.add_argument("--run-id", help="继续已有套图")
+    parser.add_argument("--confirm-cover", action="store_true", help="确认 --run-id 的封面并继续")
+    parser.add_argument("--scheduler", action="store_true", help="启动持久队列和定时心跳")
     args = parser.parse_args(argv)
+    if args.confirm_cover and not args.run_id:
+        parser.error("--confirm-cover requires --run-id")
     cfg = load_config(Path(args.config) if args.config else None)
 
     if args.check_auth:
@@ -280,6 +386,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0 if status["logged_in"] else 2
 
     if args.sync_cache:
+        if cfg.codex.image_mode == "subscription":
+            from anime_bday.sync_characters import main as sync_main
+            options = ["--config", str(args.config)] if args.config else []
+            return sync_main(options + (["--mock"] if args.mock else []))
         client = AniListClient(
             cache_dir=cfg.data_path / "_cache",
             cache_ttl_days=cfg.sources.anilist_cache_ttl_days,
@@ -288,6 +398,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         rows = client.sync_popular_cache()
         print(f"已同步 {len(rows)} 位热门角色生日缓存 -> {client.cache_path}")
         return 0
+
+    if (args.engine or cfg.pipeline.engine) == "codex" and cfg.codex.image_mode == "subscription":
+        return _calendar_command(cfg, args)
+    if not args.mock and cfg.codex.image_mode != "api_tool":
+        parser.error("Direct generation requires explicit api_tool configuration")
 
     if args.list_today:
         target_dt, is_today = parse_target_date(args.date, cfg.scheduler.timezone)

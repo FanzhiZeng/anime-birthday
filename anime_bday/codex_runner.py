@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import copy
 import os
 import re
 import shutil
@@ -8,16 +9,24 @@ import subprocess
 import sys
 import threading
 import time
+import tempfile
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from PIL import Image
 
 from anime_bday.config import AppConfig
+from anime_bday.db import load_checkpoints, dump_checkpoints
+from anime_bday.grid_composer import ArtifactRebuilder, invalidate_scopes
+from anime_bday.presets import get_preset
+from anime_bday.run_store import character_info, child, digest, run_directory, run_lock, signature, snapshot, thumbnail, timestamp
+from anime_bday.sources.references import collect_reference_images
 from anime_bday.models import CharacterInfo, PanelSpec, ReferenceImage
 from anime_bday.sources.zh_name import is_clean_zh_cn, normalize_zh_cn
-from anime_bday.tools.gpt_image_tool import generate_gpt_image
+from anime_bday.tools.gpt_image_tool import generate_gpt_image, render_mock_panel
 
 ProgressCallback = Optional[Callable[[Dict[str, Any]], None]]
 
@@ -221,7 +230,7 @@ def _build_codex_env(cfg: AppConfig, resolved_bin: Optional[str] = None) -> Dict
         parts = cur_path.split(os.pathsep) if cur_path else []
         if bin_dir not in parts:
             env["PATH"] = f"{bin_dir}{os.pathsep}{cur_path}" if cur_path else bin_dir
-    if cfg.codex.image_mode == "subscription" and cfg.codex.unset_openai_api_key:
+    if cfg.codex.image_mode == "subscription":
         env.pop("OPENAI_API_KEY", None)
         env.pop("OPENAI_BASE_URL", None)
     return env
@@ -984,3 +993,396 @@ def run_codex_core(
         concurrency_override=max_workers,
     )
     return theme_summary, panels, log_path
+
+
+def _subscription_exec(db, root, prompt, refs, **options):
+    cfg = replace(db.cfg, root_dir=root)
+    if cfg.codex.image_mode != "subscription":
+        raise ValueError("The two-stage engine requires subscription image mode")
+    auth = check_codex_auth(cfg)
+    if not auth["logged_in"] or "chatgpt" not in auth["detail"].lower():
+        raise RuntimeError("Codex needs an active ChatGPT subscription login for image generation")
+    proc = _run_codex_exec(auth["resolved_path"], cfg, prompt, refs, **options)
+    with (root / "codex_events.log").open("a", encoding="utf-8") as log:
+        log.write(proc.stdout + "\n" + proc.stderr + "\n")
+    if proc.returncode:
+        raise RuntimeError(f"Codex exited with status {proc.returncode}; see codex_events.log")
+
+
+def _make_plan(db, root, char, refs, style, mock):
+    if mock:
+        theme, specs = build_default_storyboard(char)
+        return dict(theme_summary_zh=theme, social_copy_zh=f"{char.display_name}，生日快乐！ #{char.series_zh or char.series_title}",
+                    cover_prompt=f"Birthday portrait of {char.display_name}, wearing her signature outfit.",
+                    panels=[p.to_dict() for p in specs])
+    schema = copy.deepcopy(STORYBOARD_SCHEMA)
+    for name in ("cover_prompt", "social_copy_zh"):
+        schema["properties"][name] = {"type": "string"}
+        schema["required"].append(name)
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        schema_path = Path(tmp) / "schema.json"
+        output = Path(tmp) / "plan.json"
+        schema_path.write_text(json.dumps(schema), encoding="utf-8")
+        times = [slot["time_label"] for slot in DEFAULT_NINE_SLOTS]
+        prompt = style.apply(f"Plan nine distinct wholesome birthday moments for {char.to_dict()}. "
+                             f"Use indices 1..9 in order, times {times}. Write English illustration prompts, "
+                             "a consistent cover portrait prompt, Mainland Chinese names, captions and social copy "
+                             "with hashtags. Use the attached references. Return the requested JSON only.")
+        _subscription_exec(db, root, prompt, refs, schema_path=schema_path, output_last_msg=output)
+        plan = json.loads(output.read_text(encoding="utf-8"))
+        if [(p["index"], p["time_label"]) for p in plan["panels"]] != list(enumerate(times, 1)):
+            raise ValueError("Storyboard indices or chronology are invalid")
+        if not all(plan[k].strip() for k in ("cover_prompt", "theme_summary_zh", "social_copy_zh")):
+            raise ValueError("Incomplete storyboard")
+        _apply_codex_zh_cn_names(char, root, plan)
+        return plan
+
+
+def _panel_spec(row):
+    return PanelSpec.from_dict(dict(row, index=row["panel_index"]))
+
+
+def _render_batch(panels, refs, stage, *, db, root, char, mock):
+    stage = Path(stage)
+    stage.mkdir(parents=True, exist_ok=True)
+    out = {p.index: stage / f"panel_{p.index:02d}.png" for p in panels}
+    if mock:
+        for p in panels:
+            render_mock_panel(out[p.index], p.prompt, db.cfg.gpt_image.size, p.index,
+                              p.time_label, p.title_zh, char.display_name)
+    else:
+        tasks = [{"index": p.index, "prompt": p.prompt, "save_png": str(out[p.index])} for p in panels]
+        prompt = ("$imagegen\nGenerate one separate full-bleed square SFW anime illustration for each item. "
+                  "Use only built-in subscription image generation. Preserve the character in the references. "
+                  "No external API, placeholder art, watermarks or text bubbles. Save each PNG at its exact path.\n"
+                  + json.dumps(tasks, ensure_ascii=False))
+        try:
+            _subscription_exec(db, root, prompt, refs)
+        except (RuntimeError, subprocess.TimeoutExpired):
+            if not any(path.is_file() for path in out.values()):
+                raise
+            # A failed or timed-out batch can still have delivered a subset.
+            # The caller verifies every individual PNG before accepting it.
+    return out
+
+
+def _render_single(panel, refs, stage, **kwargs):
+    return _render_batch([panel], refs, stage, **kwargs)[panel.index]
+
+
+def _checked_output(path, stage):
+    path = Path(path).resolve()
+    if not path.is_relative_to(Path(stage).resolve()) or not path.is_file():
+        raise ValueError("Expected a PNG in the current attempt directory")
+    with Image.open(path, formats=["PNG"]) as image:
+        if image.width != image.height:
+            raise ValueError("Panel must be square")
+        image.verify()
+    return path
+
+
+def _finish_swap(db, root, rid):
+    """Replay the journal whether neither, one or both current files were replaced."""
+    with db.connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        run, panels = snapshot(conn, rid)
+        cp = load_checkpoints(run["checkpoints_json"])
+        swap = cp["pending_swap"]
+        if not swap:
+            return
+        i = swap["panel_index"]
+        p = next(p for p in panels if p["panel_index"] == i)
+        stage = child(root, swap["staging_dir"])
+        for field, filename, checksum in (("image_path", "new.png", "image_sha256"),
+                                           ("thumb_path", "new.webp", "thumb_sha256")):
+            target = child(root, swap[field])
+            candidate = stage / filename
+            if candidate.exists() and digest(candidate) == swap["record"][checksum]:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                candidate.replace(target)
+            elif not target.exists() or digest(target) != swap["record"][checksum]:
+                raise RuntimeError("Image swap cannot be verified")
+        history = json.loads(p["history_json"])
+        if swap["history"]:
+            history.append(swap["history"])
+        if i:
+            cp["panels"][str(i)] = swap["record"]
+        else:
+            cp["cover"] = swap["record"]
+        cp["pending_swap"] = None
+        conn.execute("""UPDATE panels SET prompt=?,ref_paths_json=?,version=?,image_path=?,thumb_path=?,
+                        history_json=?,status=?,error='',updated_at=? WHERE id=?""",
+                     (swap["prompt"], json.dumps(swap["refs"]), swap["new_version"], swap["image_path"],
+                      swap["thumb_path"], json.dumps(history), swap["status"], timestamp(db), p["id"]))
+        conn.execute("""UPDATE runs SET checkpoints_json=?,artifacts_dirty=1,style_preset=?,
+                        cover_confirmed=?,publish_approved_at=CASE WHEN published=1 THEN publish_approved_at END,
+                        publish_approved_by=CASE WHEN published=1 THEN publish_approved_by END WHERE id=?""",
+                     (dump_checkpoints(cp), swap["style"], int(bool(cp["cover"]["confirmed_version"])), rid))
+        if i == 0 and not cp["cover"]["confirmed_version"]:
+            conn.execute("UPDATE runs SET status='awaiting_cover_confirm' WHERE id=? AND published=0", (rid,))
+    if stage.exists():
+        stage.rmdir()
+
+
+def reconcile_image_swaps(db):
+    with db.connection() as conn:
+        runs = [r["id"] for r in conn.execute("SELECT id,checkpoints_json FROM runs")
+                if load_checkpoints(r["checkpoints_json"])["pending_swap"]]
+    for rid in runs:
+        with run_lock(db, rid, "images"):
+            _finish_swap(db, run_directory(db, rid), rid)
+
+
+def _install_image(db, rid, row, source, refs, prompt, *, mock, style, confirm=False):
+    root = run_directory(db, rid)
+    i = row["panel_index"]
+    stem = f"panel_{i:02d}" if i else "cover"
+    image = f"panels/{stem}.png" if i else "cover/cover.png"
+    thumb = f"thumbs/{stem}.webp"
+    replaced = bool(row["image_path"])
+    version = row["version"] + int(replaced)
+    stage = child(root, f".staging/{uuid.uuid4().hex}")
+    stage.mkdir(parents=True)
+    # The durable staging directory survives interruption between the two replaces.
+    try:
+        shutil.copyfile(source, stage / "new.png")
+        thumbnail(stage / "new.png", stage / "new.webp")
+        history = None
+        if replaced:
+            history = {"version": row["version"], "replaced_at": timestamp(db)}
+            for key, ext in (("image_path", "png"), ("thumb_path", "webp")):
+                old = child(root, row[key])
+                if old.exists():
+                    archive = f"previous/{stem}_{row['version']}.{ext}"
+                    dest = child(root, archive)
+                    dest.parent.mkdir(exist_ok=True)
+                    if dest.exists() and digest(dest) != digest(old):
+                        raise RuntimeError("Archive already contains a different version")
+                    if not dest.exists():
+                        shutil.copyfile(old, stage / f"archive.{ext}")
+                        (stage / f"archive.{ext}").replace(dest)
+                    history[key] = archive
+                else:
+                    history[key] = ""
+        with db.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run, _ = snapshot(conn, rid)
+            cp = load_checkpoints(run["checkpoints_json"])
+            record = dict(version=version, image_sha256=digest(stage / "new.png"), thumb_sha256=digest(stage / "new.webp"))
+            if i:
+                record.update(cover_version=cp["cover"]["confirmed_version"], input_fingerprint=signature([prompt, refs]))
+            else:
+                record.update(verified=True, confirmed_version=version if confirm else 0)
+            cp["pending_swap"] = dict(panel_index=i, old_version=row["version"], new_version=version,
+                                      new_sha256=record["image_sha256"], staging_dir=stage.relative_to(root).as_posix(),
+                                      image_path=image, thumb_path=thumb, status="mock" if mock else "generated",
+                                      history=history, record=record, prompt=prompt, refs=refs, style=style)
+            conn.execute("UPDATE runs SET checkpoints_json=? WHERE id=?", (dump_checkpoints(cp), rid))
+    except BaseException:
+        shutil.rmtree(stage)
+        raise
+    _finish_swap(db, root, rid)
+
+
+def _run_data(db, rid):
+    with db.connection() as conn:
+        run, panels = snapshot(conn, rid)
+        char = character_info(conn.execute("SELECT * FROM characters WHERE id=?", (run["character_id"],)).fetchone())
+    return run, panels, char
+
+
+def plan_and_generate_cover(db, run_id, *, mock=False, progress_cb=None):
+    root = run_directory(db, run_id)
+    root.mkdir(parents=True, exist_ok=True)
+    with run_lock(db, run_id, "images"):
+        _finish_swap(db, root, run_id)
+        run, panels, char = _run_data(db, run_id)
+        cp = load_checkpoints(run["checkpoints_json"])
+        if run["published"]:
+            return run
+        style = get_preset(run["style_preset"])
+        paths = json.loads(run["references_json"])
+        if not cp["profile_refs"]["verified"] or not all(child(root, p).is_file() for p in paths):
+            refs = collect_reference_images(char, root / "references", db.cfg, mock=mock)
+            paths = [Path(r.local_path).resolve().relative_to(root).as_posix() for r in refs]
+            cp["profile_refs"].update(verified=True, refs_sha256=signature([digest(child(root, p)) for p in paths]),
+                                      updated_at=timestamp(db))
+            with db.connection() as conn:
+                conn.execute("UPDATE runs SET references_json=?,checkpoints_json=?,status='planning' WHERE id=?",
+                             (json.dumps(paths), dump_checkpoints(cp), run_id))
+        refs = [child(root, p) for p in paths]
+        (root / "character_profile.json").write_text(json.dumps(char.to_dict(), ensure_ascii=False), encoding="utf-8")
+        if not cp["storyboard"]["verified"] or len(panels) != 10:
+            plan = _make_plan(db, root, char, refs, style, mock)
+            cover = PanelSpec(0, "COVER", "生日封面", "Cover", "", plan["cover_prompt"]).to_dict()
+            with db.connection() as conn:
+                for p in [cover, *plan["panels"]]:
+                    conn.execute("""INSERT INTO panels(run_id,panel_index,time_label,title_zh,title_en,caption_zh,
+                                 mood,outfit,prompt,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                                 (run_id, p["index"], p["time_label"], p["title_zh"], p["title_en"], p["caption_zh"],
+                                  p["mood"], p["outfit"], style.apply(p["prompt"]), timestamp(db)))
+                cp["storyboard"].update(verified=True, input_fingerprint=signature([char.to_dict(), paths, style.id]),
+                                        updated_at=timestamp(db))
+                conn.execute("UPDATE characters SET name_zh=?,series_zh=? WHERE id=?",
+                             (char.name_zh, char.series_zh, run["character_id"]))
+                conn.execute("""UPDATE runs SET theme_summary_zh=?,social_copy_zh=?,checkpoints_json=?,
+                              status='planning',codex_log_path='codex_events.log' WHERE id=?""",
+                             (plan["theme_summary_zh"], plan["social_copy_zh"], dump_checkpoints(cp), run_id))
+            run, panels, char = _run_data(db, run_id)
+        (root / "storyboard.json").write_text(json.dumps(dict(theme_summary_zh=run["theme_summary_zh"],
+            social_copy_zh=run["social_copy_zh"], cover_prompt=panels[0]["prompt"], panels=panels[1:]),
+            ensure_ascii=False, indent=2), encoding="utf-8")
+        with db.connection() as conn:
+            auto = run["mode"] == "auto" and conn.execute("SELECT auto_confirm_cover FROM scheduler_settings").fetchone()[0]
+        cover = panels[0]
+        if not _verified(root, cover, cp["cover"]):
+            with tempfile.TemporaryDirectory(dir=root) as tmp:
+                path = _render_single(_panel_spec(cover), refs, Path(tmp), db=db, root=root, char=char, mock=mock)
+                _install_image(db, run_id, cover, _checked_output(path, tmp), paths, cover["prompt"],
+                               mock=mock, style=style.id, confirm=auto)
+        with db.connection() as conn:
+            conn.execute("""UPDATE runs SET status=CASE WHEN cover_confirmed=0 THEN 'awaiting_cover_confirm'
+                            WHEN status='completed' THEN status ELSE 'generating' END, updated_at=? WHERE id=?""",
+                         (timestamp(db), run_id))
+        _emit(progress_cb, stage="cover", percent=20)
+        return _run_data(db, run_id)[0]
+
+
+def _verified(root, row, record):
+    if row["status"] not in ("generated", "mock") or not row["image_path"]:
+        return False
+    path = child(root, row["image_path"])
+    if row["panel_index"] and record.get("input_fingerprint"):
+        if record["input_fingerprint"] != signature([row["prompt"], json.loads(row["ref_paths_json"])]):
+            return False
+    return path.is_file() and row["version"] == record.get("version") and digest(path) == record.get("image_sha256")
+
+
+def generate_panels_from_cover(db, run_id, *, mock=False, progress_cb=None, batch_gen_fn=None, single_gen_fn=None):
+    root = run_directory(db, run_id)
+    with run_lock(db, run_id, "images"):
+        _finish_swap(db, root, run_id)
+        run, panels, char = _run_data(db, run_id)
+        cp = load_checkpoints(run["checkpoints_json"])
+        if not panels or not run["cover_confirmed"] or not _verified(root, panels[0], cp["cover"]):
+            raise ValueError("A confirmed, valid cover is required")
+        if cp["cover"]["confirmed_version"] != panels[0]["version"]:
+            raise ValueError("Cover confirmation is stale")
+        if run["published"]:
+            return run
+        ref_names = [panels[0]["image_path"], *json.loads(run["references_json"])[:2]]
+        refs = [child(root, p) for p in ref_names]
+        todo = [p for p in panels[1:] if not _verified(root, p, cp["panels"].get(str(p["panel_index"]), {}))]
+        cfg = db.cfg.codex
+        batch = cfg.strategy == "batch_session"
+        size = cfg.batch_size if batch else cfg.max_concurrency
+        errors = []
+        completed = 9 - len(todo)
+        with db.connection() as conn:
+            conn.execute("UPDATE runs SET status='generating' WHERE id=?", (run_id,))
+        for start in range(0, len(todo), size):
+            rows = todo[start:start + size]
+            with tempfile.TemporaryDirectory(dir=root) as tmp:
+                stage = Path(tmp)
+                opts = dict(db=db, root=root, char=char, mock=mock)
+                produced = {}
+                if batch:
+                    try:
+                        produced = (batch_gen_fn or _render_batch)([_panel_spec(p) for p in rows], refs, stage, **opts)
+                    except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                        pass
+
+                def generate(p):
+                    i = p["panel_index"]
+                    if i in produced:
+                        try:
+                            return _checked_output(produced[i], stage)
+                        except (ValueError, OSError, SyntaxError):
+                            pass
+                    for attempt in range(cfg.panel_retries + 1):
+                        folder = stage / f"single_{i}_{attempt}"
+                        folder.mkdir()
+                        try:
+                            return _checked_output((single_gen_fn or _render_single)(_panel_spec(p), refs, folder, **opts), folder)
+                        except Exception:
+                            if attempt >= cfg.panel_retries:
+                                raise
+                            time.sleep(cfg.panel_cooldown_seconds)
+
+                with ThreadPoolExecutor(max_workers=1 if batch else cfg.max_concurrency) as pool:
+                    tasks = {}
+                    for p in rows:
+                        if tasks and not batch and not mock:
+                            time.sleep(cfg.stagger_seconds)
+                        tasks[pool.submit(generate, p)] = p
+                    for future in as_completed(tasks):
+                        p = tasks[future]
+                        try:
+                            source = future.result()
+                            _install_image(db, run_id, p, source, ref_names, p["prompt"], mock=mock,
+                                           style=run["style_preset"])
+                            completed += 1
+                        except Exception as exc:
+                            errors.append(str(exc))
+                            with db.connection() as conn:
+                                active = conn.execute("SELECT checkpoints_json FROM runs WHERE id=?", (run_id,)).fetchone()
+                                if load_checkpoints(active[0])["pending_swap"]:
+                                    # Preserve the unfinished commit for replay before any later panel writes.
+                                    raise
+                                conn.execute("UPDATE panels SET status='failed',error=? WHERE id=?", (str(exc), p["id"]))
+                        _emit(progress_cb, stage="generating", completed_panels=completed, total_panels=9,
+                              percent=20 + completed * 8)
+        state = "partial" if errors and completed else "failed" if errors else "completed"
+        with db.connection() as conn:
+            conn.execute("UPDATE runs SET status='composing',artifacts_dirty=1 WHERE id=?", (run_id,))
+        ArtifactRebuilder(db).rebuild_run(run_id)
+        with db.connection() as conn:
+            conn.execute("UPDATE runs SET status=?, error=?, updated_at=? WHERE id=?",
+                         (state, "\n".join(errors), timestamp(db), run_id))
+        return _run_data(db, run_id)[0]
+
+
+def hide_for_redraw(conn, run, panel):
+    if run["published"]:
+        scopes = {"public": ("public", "members"), "members": ("members",), "hidden": ()}[panel["visibility"]]
+        invalidate_scopes(conn, run["id"], scopes)
+        conn.execute("UPDATE panels SET visibility='hidden',scheduled_visibility='hidden' WHERE id=?", (panel["id"],))
+
+
+def redraw_single_panel(db, run_id, panel_index, *, prompt=None, ref_paths=None, style_preset=None,
+                        mock=False, progress_cb=None, single_gen_fn=None):
+    root = run_directory(db, run_id)
+    with run_lock(db, run_id, "images"):
+        _finish_swap(db, root, run_id)
+        with db.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run, panels = snapshot(conn, run_id)
+            panel = next((p for p in panels if p["panel_index"] == panel_index), None)
+            if panel is None or (style_preset and panel_index):
+                raise ValueError("Invalid redraw target or style")
+            style = get_preset(style_preset or run["style_preset"])
+            names = list(json.loads(run["references_json"]) if ref_paths is None else ref_paths)
+            if panel_index:
+                if not run["cover_confirmed"]:
+                    raise ValueError("Confirm the cover before redrawing a storyboard panel")
+                names = [panels[0]["image_path"], *[p for p in names if p != panels[0]["image_path"]]]
+            refs = [child(root, p) for p in names]
+            if not all(p.is_file() for p in refs):
+                raise ValueError("Reference missing")
+            hide_for_redraw(conn, run, panel)
+        if run["published"]:
+            ArtifactRebuilder(db).rebuild_run(run_id)
+        char = _run_data(db, run_id)[2]
+        spec = _panel_spec(panel)
+        if prompt:
+            spec.prompt = style.apply(prompt)
+        elif style_preset:
+            spec.prompt = style.apply(spec.prompt.split("\nArt direction:")[0])
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            path = (single_gen_fn or _render_single)(spec, refs, Path(tmp), db=db, root=root, char=char, mock=mock)
+            confirmed = bool(run["cover_confirmed"]) and (run["mode"] == "auto" or run["published"])
+            _install_image(db, run_id, panel, _checked_output(path, tmp), names, spec.prompt, mock=mock,
+                           style=style.id, confirm=confirmed)
+        ArtifactRebuilder(db).rebuild_run(run_id)
+        _emit(progress_cb, stage="redraw", percent=100)
+        return _run_data(db, run_id)[0]

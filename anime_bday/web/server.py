@@ -117,7 +117,9 @@ def _relative_file_url(run_id: str, run_dir: Path, path_str: str) -> str:
 
 
 def load_run_manifest(runs_dir: Path, run_id: str) -> Optional[Dict[str, Any]]:
-    run_dir = runs_dir / run_id
+    run_dir = (runs_dir / run_id).resolve()
+    if run_dir.parent != runs_dir.resolve():
+        return None
     manifest_path = run_dir / "manifest.json"
     if not manifest_path.exists():
         return None
@@ -284,6 +286,10 @@ def create_handler(cfg: AppConfig, jobs: JobRegistry):
                 run_id = urllib.parse.unquote(parts[0])
                 subpath = urllib.parse.unquote(parts[1])
                 base_dir = (runs_dir / run_id).resolve()
+                # The legacy gallery may serve only legacy manifest-backed runs.
+                if base_dir.parent != runs_dir.resolve() or not (base_dir / "manifest.json").is_file():
+                    self._send_json({"error": "Run not found"}, status=404)
+                    return
                 target = (base_dir / subpath).resolve()
                 try:
                     target.relative_to(base_dir)

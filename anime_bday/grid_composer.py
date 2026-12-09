@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import zipfile
+import json
+import tempfile
+from dataclasses import asdict
 from pathlib import Path
 from typing import List, Tuple
 
@@ -8,6 +11,8 @@ from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageOps
 
 from anime_bday.config import GridSettings
 from anime_bday.models import CharacterInfo, PanelSpec
+from anime_bday.db import dump_checkpoints, load_checkpoints
+from anime_bday.run_store import character_info, child, digest, run_directory, run_lock, signature, snapshot, thumbnail, timestamp
 
 
 def _load_font(
@@ -210,3 +215,232 @@ def create_download_bundle(run_dir: Path, date_str: str, slug: str) -> Path:
                 zf.write(r, arcname=f"references/{r.name}")
 
     return zip_path
+
+
+_LAYOUTS = ((), (1,), (2,), (3,), (2, 2), (2, 3), (3, 3), (2, 3, 2), (3, 2, 3), (3, 3, 3), (1, 3, 3, 3))
+
+
+def compose_adaptive_grid(images, *, output_clean, output_poster, output_clean_thumb, output_poster_thumb,
+                          character, grid_cfg, date_str, include_cover=False):
+    """Compose one canvas at a time and center short rows within the widest row."""
+    if not 1 <= len(images) <= 10:
+        raise ValueError("Grid requires 1..10 images")
+    layout = _LAYOUTS[len(images)]
+    tile = grid_cfg.tile_size
+    font = _load_font(max(14, tile // 16), custom_font_path=grid_cfg.font_path)
+    for poster, target, thumb in ((False, output_clean, output_clean_thumb), (True, output_poster, output_poster_thumb)):
+        gap = grid_cfg.poster_gap if poster else grid_cfg.clean_gap
+        header = max(54, tile // 4) if poster else 0
+        caption = max(30, tile // 8) if poster else 0
+        width = max(layout) * (tile + gap) + gap
+        height = header + len(layout) * (tile + caption + gap) + gap
+        background = grid_cfg.poster_bg_color if poster else grid_cfg.clean_bg_color
+        with Image.new("RGB", (width, height), background) as canvas:
+            draw = ImageDraw.Draw(canvas)
+            if poster:
+                draw.text((gap, gap), f"{character.display_name} · {date_str}", font=font, fill="white")
+            it = iter(images)
+            for line, count in enumerate(layout):
+                y = header + gap + line * (tile + caption + gap)
+                x = (width - count * tile - (count - 1) * gap) // 2
+                for _ in range(count):
+                    entry = next(it)
+                    with Image.open(entry["image_path"]) as src:
+                        with ImageOps.fit(src, (tile, tile), method=Image.Resampling.LANCZOS) as fitted:
+                            canvas.paste(fitted, (x, y))
+                    if poster:
+                        draw.text((x, y + tile), f"{entry['time_label']}  {entry['title_zh']}", font=font, fill="white")
+                    x += tile + gap
+            target = Path(target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            canvas.save(target)
+            canvas.thumbnail((480, 480), Image.Resampling.LANCZOS)
+            Path(thumb).parent.mkdir(parents=True, exist_ok=True)
+            canvas.save(thumb, "WEBP", quality=85)
+
+
+def invalidate_scopes(conn, run_id, scopes):
+    columns = []
+    for scope in scopes:
+        if scope not in ("public", "members"):
+            raise ValueError("Unknown artifact scope")
+        columns.extend(f"grid_{scope}_{variant}_path=''" for variant in ("clean", "clean_thumb", "poster", "poster_thumb"))
+        if scope == "members":
+            columns.append("bundle_members_zip_path=''")
+    conn.execute("UPDATE runs SET " + ", ".join(["artifacts_dirty=1", *columns]) + " WHERE id=?", (run_id,))
+
+
+def set_panel_visibility(db, run_id, panel_index, visibility):
+    """Apply the access decision immediately, then rebuild outside the transaction."""
+    audiences = {"public": {"public", "members"}, "members": {"members"}, "hidden": set()}
+    if visibility not in audiences:
+        raise ValueError("Invalid panel visibility")
+    with db.connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        run, panels = snapshot(conn, run_id)
+        row = next((p for p in panels if p["panel_index"] == panel_index), None)
+        if row is None:
+            raise ValueError("Unknown panel")
+        invalidate_scopes(conn, run_id, audiences[row["visibility"]] - audiences[visibility] if run["published"] else ())
+        conn.execute("UPDATE panels SET visibility=?,scheduled_visibility=?,updated_at=? WHERE id=?",
+                     (visibility if run["published"] else "hidden", visibility, timestamp(db), row["id"]))
+        if not run["published"] and row["scheduled_visibility"] != visibility:
+            conn.execute("UPDATE runs SET publish_approved_at=NULL,publish_approved_by=NULL WHERE id=?", (run_id,))
+    return ArtifactRebuilder(db).rebuild_run(run_id)
+
+
+def _artifact_inputs(db, conn, run_id):
+    run, panels = snapshot(conn, run_id)
+    char = character_info(conn.execute("SELECT * FROM characters WHERE id=?", (run["character_id"],)).fetchone())
+    cp = load_checkpoints(run["checkpoints_json"])
+    visible = "visibility" if run["published"] else "scheduled_visibility"
+    items = []
+    for p in panels:
+        if p["status"] not in ("mock", "generated") or not p["image_path"]:
+            continue
+        i = p["panel_index"]
+        record = cp["cover"] if i == 0 else cp["panels"].get(str(i), {})
+        items.append(dict(index=i, image_path=p["image_path"], thumb_path=p["thumb_path"],
+                          thumb_digest=record.get("thumb_sha256", ""),
+                          version=p["version"], digest=record.get("image_sha256", ""), visibility=p[visible],
+                          time_label=p["time_label"], title_zh=p["title_zh"]))
+    sig = signature([items, char.display_name, run["date_str"], run["include_cover_in_grid"], asdict(db.cfg.grid)])
+    return run, char, items, sig
+
+
+class ArtifactRebuilder:
+    def __init__(self, db):
+        self.db = db
+
+    def rebuild_run(self, run_id):
+        db = self.db
+        root = run_directory(db, run_id)
+        root.mkdir(parents=True, exist_ok=True)
+        with run_lock(db, run_id, "artifacts"), tempfile.TemporaryDirectory(dir=root) as tmp:
+            stage = Path(tmp)
+            with db.connection() as conn:
+                run, char, items, sig = _artifact_inputs(db, conn, run_id)
+            if run["status"] == "completed" and len(items) != 10:
+                raise ValueError("Completed run is missing a source image")
+            previous = load_checkpoints(run["checkpoints_json"])["artifacts"]
+            same_inputs = sig == previous["input_signature"]
+            grids = {}
+            staged = {}
+            pointers = {}
+            for item in items:
+                src = child(root, item["image_path"])
+                if item["digest"] and digest(src) != item["digest"]:
+                    raise ValueError(f"Source image changed: {src.name}")
+                if item["thumb_path"]:
+                    rel = item["thumb_path"]
+                    current = child(root, rel)
+                    if not current.is_file() or (item["thumb_digest"] and digest(current) != item["thumb_digest"]):
+                        thumbnail(src, child(stage, rel))
+                        staged[rel] = child(stage, rel)
+            for scope in ("public", "members"):
+                allowed = {"public"} if scope == "public" else {"public", "members"}
+                selected = [i for i in items if i["visibility"] in allowed and (i["index"] or run["include_cover_in_grid"])]
+                key = tuple(i["index"] for i in selected)
+                if key not in grids:
+                    paths = {}
+                    for variant in ("clean", "poster"):
+                        name = f"grid_{scope}_{variant}_v{sig}"
+                        paths[variant] = f"grids/{name}.png" if key else ""
+                        paths[variant + "_thumb"] = f"thumbs/{name}.webp" if key else ""
+                    valid = key and all(child(root, rel).is_file() for rel in paths.values())
+                    if valid and same_inputs:
+                        valid = signature([digest(child(root, rel)) for rel in paths.values()]) == previous[scope + "_grid_hash"]
+                    if key and not valid:
+                        outputs = {"output_" + k: child(stage, rel) for k, rel in paths.items()}
+                        compose_adaptive_grid([dict(i, image_path=child(root, i["image_path"])) for i in selected],
+                                              character=char, grid_cfg=db.cfg.grid, date_str=run["date_str"],
+                                              include_cover=bool(run["include_cover_in_grid"]), **outputs)
+                        staged.update({rel: child(stage, rel) for rel in paths.values()})
+                    grids[key] = paths
+                for variant, rel in grids[key].items():
+                    pointers[f"grid_{scope}_{variant}_path"] = rel
+
+            for scope in ("members", "admin"):
+                selected = [i for i in items if scope == "admin" or i["visibility"] in ("members", "public")]
+                rel = f"bundles/bundle_{scope}_v{sig}.zip" if selected else ""
+                pointers[f"bundle_{scope}_zip_path"] = rel
+                if not rel:
+                    continue
+                if child(root, rel).is_file() and same_inputs and digest(child(root, rel)) == previous[scope + "_zip_hash"]:
+                    continue
+                dest = child(stage, rel)
+                dest.parent.mkdir(exist_ok=True)
+                with zipfile.ZipFile(dest, "w") as bundle:
+                    for i in selected:
+                        bundle.write(child(root, i["image_path"]), i["image_path"])
+                    for variant in ("clean", "poster"):
+                        grid = pointers[f"grid_members_{variant}_path"]
+                        if grid:
+                            bundle.write(staged.get(grid, child(root, grid)), Path(grid).name)
+                    if scope == "admin":
+                        for ref in sorted((root / "references").glob("*")):
+                            if ref.is_file() and ref.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+                                bundle.write(child(root, ref.relative_to(root)), ref.relative_to(root).as_posix())
+                staged[rel] = dest
+
+            def file_digest(rel):
+                return digest(staged.get(rel, child(root, rel)))
+
+            hashes = {}
+            for scope in ("members", "public"):
+                paths = [pointers[f"grid_{scope}_{v}_path"] for v in ("clean", "clean_thumb", "poster", "poster_thumb")]
+                hashes[scope + "_grid_hash"] = signature([file_digest(p) for p in paths]) if paths[0] else ""
+            for scope in ("members", "admin"):
+                path = pointers[f"bundle_{scope}_zip_path"]
+                hashes[scope + "_zip_hash"] = file_digest(path) if path else ""
+            with db.connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                current, _, _, latest = _artifact_inputs(db, conn, run_id)
+                if sig != latest:
+                    raise RuntimeError("Artifact inputs changed during rebuild")
+                for rel, path in staged.items():
+                    dest = child(root, rel)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    path.replace(dest)
+                cp = load_checkpoints(current["checkpoints_json"])
+                record = cp["artifacts"]
+                record.update(input_signature=sig, verified_at=timestamp(db), **hashes)
+                for scope in ("public", "members"):
+                    record[scope + "_count"] = sum((bool(i["index"]) or bool(run["include_cover_in_grid"])) and
+                                                    (i["visibility"] == "public" or i["visibility"] == scope)
+                                                    for i in items)
+                assignments = ", ".join(f"{k}=?" for k in pointers)
+                conn.execute(f"UPDATE runs SET {assignments}, checkpoints_json=?, artifacts_dirty=0 WHERE id=?",
+                             (*pointers.values(), dump_checkpoints(cp), run_id))
+            live = set(pointers.values())
+            for pattern in ("grids/grid_*", "thumbs/grid_*", "bundles/bundle_*"):
+                for path in root.glob(pattern):
+                    if path.relative_to(root).as_posix() not in live:
+                        child(root, path.relative_to(root)).unlink(missing_ok=True)
+            return dict(pointers, input_signature=sig, artifacts_dirty=0)
+
+
+def cleanup_previous_versions(db, run_id=None):
+    with db.connection() as conn:
+        ids = [r[0] for r in conn.execute("SELECT id FROM runs WHERE ? IS NULL OR id=?", (run_id, run_id))]
+    deleted = 0
+    for rid in ids:
+        root = run_directory(db, rid)
+        with run_lock(db, rid, "images"), db.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run, panels = snapshot(conn, rid)
+            swap = load_checkpoints(run["checkpoints_json"])["pending_swap"] or {}
+            for p in panels:
+                if p["panel_index"] == swap.get("panel_index"):
+                    continue
+                for old in json.loads(p["history_json"]):
+                    for field in ("image_path", "thumb_path"):
+                        if old.get(field):
+                            path = child(root, old[field])
+                            if path.parent != child(root, "previous"):
+                                raise ValueError("Invalid archive path")
+                            if path.exists():
+                                path.unlink()
+                                deleted += 1
+                conn.execute("UPDATE panels SET history_json='[]' WHERE id=?", (p["id"],))
+    return {"deleted_files": deleted}

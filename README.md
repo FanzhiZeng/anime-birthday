@@ -10,7 +10,7 @@
 
 - **纯 ChatGPT 订阅额度生图（零 API 费用）**：默认 `codex.image_mode: "subscription"`，执行 `codex exec` 时会自动屏蔽子进程中的 `OPENAI_API_KEY`，强制走 `~/.codex/auth.json` 的 ChatGPT 订阅 OAuth 会话与内置 `$imagegen` 生图能力。
 - **逐格生成 + 断点续跑（`per_panel` + 默认 `--resume`）**：先规划 `storyboard.json`，再逐张生成 `panel_01.png` ~ `panel_09.png`（带可配置冷却间隔 `panel_cooldown_seconds` 避免触发 Plus 滚动限流）；万一中途遇限流，再次运行自动跳过已生成的图片，不浪费订阅额度。
-- **自动回收生成图**：即使 `$imagegen` 将图片输出在 `~/.codex/generated_images/` 而未直接移动到目标路径，管线也会自动识别最新生成的有效图片并归档到 `panels/panel_XX.png`。
+- **分镜落盘与归档**：M2 从每次尝试的独立暂存目录校验 PNG，成功后更新 `panels/panel_XX.png`。重绘前一版保存在该套作品的 `previous/` 下。
 - **公网 Web 访问保护**：在 `.env` 中设置 `WEB_AUTH_USER` 和 `WEB_AUTH_PASS` 即可开启 HTTP Basic Auth，防止陌生人点击网页「手动生成」消耗你的订阅额度。
 - **Linux 中文字体开箱即用**：一键脚本和 Dockerfile 自动安装 `fonts-noto-cjk`，海报版九宫格中文标题不乱码。
 
@@ -54,11 +54,16 @@ WEB_AUTH_PASS=你的高强度密码
 # 运行自动化测试
 uv run python -m unittest discover -s tests -v
 
-# 联网查看今日人气寿星列表（不消耗订阅额度）
+# M2 首次使用时同步生日角色库、补全近期角色，再从 SQLite 查看今日排期
+uv run anime-bday-sync --limit 4000 --enrich-days 30
 uv run anime-bday --list-today
 
 # 离线 Mock 生成一套九宫格预览（不消耗订阅额度）
 uv run anime-bday --mock
+
+# 手动任务先停在封面确认。用上一条命令输出的 run_id 继续
+uv run anime-bday --mock --mode manual
+uv run anime-bday --mock --run-id RUN_ID --confirm-cover
 
 # 真实消耗 ChatGPT 订阅额度生成今日寿星 9 宫格
 ./deploy/run_daily.sh
@@ -66,6 +71,10 @@ uv run anime-bday --mock
 # 启动轻量 Web 画廊（浏览器访问 http://127.0.0.1:8787 ）
 uv run anime-bday-web --host 0.0.0.0 --port 8787
 ```
+
+M2 命令行输出作品目录和发布状态。正式运行使用 `data/anime_bday.db` 与 `data/runs/`，Mock 预览使用 `data/_mock/`。手动任务生成结束后等待成品审批。当前 Web 画廊读取旧版 manifest，SQLite 作品的 Web 审批与下载属于 M3。
+
+使用 M2 提前生成、到期发布和通知时，运行一个 `uv run anime-bday --scheduler` 常驻进程。已有 daily.timer 或 cron 定时生成的部署应先停用旧触发器。配置 `notify.site_url` 为收件人可访问的站点地址，SMTP 和 Webhook 凭证放入本地 `.env`。
 
 ### 5. 启用 systemd 常驻 Web 画廊 + 每日定时生成
 将 `deploy/systemd/*.service` 中的 `ubuntu` 和 `/opt/anime-birthday-pipeline` 替换为你云服务器的实际用户名和目录，然后：
