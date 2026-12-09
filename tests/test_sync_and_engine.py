@@ -156,6 +156,36 @@ class M2SyncAndEnrichmentTests(unittest.TestCase):
         payload = json.loads(mock_print.call_args[0][0])
         self.assertIn("enriched", payload)
 
+    def test_online_enrichment_marks_checked_when_no_name_found_but_retries_after_network_error(self) -> None:
+        from anime_bday.sync_characters import ensure_character_zh_enriched
+
+        sync_index(
+            self.db,
+            [
+                CharacterInfo("anilist", "3001", "Obscure One", name_native="オブスキュア", birthday_month=3, birthday_day=3, gender="Female", favourites=10),
+                CharacterInfo("anilist", "3002", "Temp Error", name_native="エラー", birthday_month=3, birthday_day=4, gender="Female", favourites=10),
+            ],
+        )
+        with self.db.connection() as conn:
+            id_ok = conn.execute("SELECT id FROM characters WHERE anilist_id=3001").fetchone()[0]
+            id_err = conn.execute("SELECT id FROM characters WHERE anilist_id=3002").fetchone()[0]
+
+        # Online lookup succeeds with no Chinese name found (errors stays empty) -> zh_enriched=1
+        with patch("anime_bday.sources.bangumi._bgm_request", return_value={"data": []}), patch(
+            "anime_bday.sources.zh_name._http_get_json", return_value={"search": [], "query": {"search": []}}
+        ):
+            row_ok = ensure_character_zh_enriched(self.db, id_ok, allow_network=True, mock=False)
+        self.assertEqual(row_ok["zh_enriched"], 1)
+        self.assertTrue(row_ok["zh_enriched_at"])
+
+        # Transient network error during online lookup -> zh_enriched remains 0 so future runs retry
+        with patch("anime_bday.sources.bangumi._bgm_request", side_effect=OSError("temporary timeout")), patch(
+            "anime_bday.sources.zh_name._http_get_json", side_effect=OSError("temporary timeout")
+        ):
+            row_err = ensure_character_zh_enriched(self.db, id_err, allow_network=True, mock=False)
+        self.assertEqual(row_err["zh_enriched"], 0)
+        self.assertIsNone(row_err["zh_enriched_at"])
+
 
 class M2TwoStageEngineAndRedrawTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -430,6 +460,154 @@ class M2TwoStageEngineAndRedrawTests(unittest.TestCase):
         self.assertEqual(p3_after["version"], 3)
         self.assertEqual(p3_after["visibility"], "hidden")
 
+    def test_single_panel_harvests_from_codex_cache_isolated_by_thread_and_checks_oauth_vs_apikey(self) -> None:
+        import subprocess
+        from anime_bday.codex_runner import _render_single, _subscription_exec
+        from anime_bday.models import PanelSpec
+
+        codex_home = self.root / "codex_home"
+        cache_dir = codex_home / "generated_images"
+        run_dir = self.cfg.data_path / "runs" / "cache_test_run"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        stage_a = run_dir / "stage_a"
+        stage_b = run_dir / "stage_b"
+
+        def fake_exec_builder(thread_id: str, color: tuple[int, int, int], other_thread: str, other_color: tuple[int, int, int]):
+            def _fake_run(resolved_bin, cfg, prompt, image_refs, **kwargs):
+                # Write BOTH this thread's image AND another concurrent thread's image into CODEX_HOME/generated_images
+                own_img = cache_dir / thread_id / "img.png"
+                other_img = cache_dir / other_thread / "img.png"
+                _write_png(own_img, color, size=(256, 256))
+                _write_png(other_img, other_color, size=(256, 256))
+                stdout = "\n".join([
+                    json.dumps({"type": "thread.started", "thread_id": thread_id}),
+                    json.dumps({"type": "item.completed", "path": str(own_img)}),
+                ])
+                return subprocess.CompletedProcess(["codex"], 0, stdout=stdout, stderr="")
+            return _fake_run
+
+        char = CharacterInfo("anilist", "4001", "Frieren", name_zh="芙莉莲", birthday_month=4, birthday_day=7)
+        panel1 = PanelSpec(1, "07:30", "清晨", "Morning", "", "Morning prompt")
+        panel2 = PanelSpec(2, "09:30", "换装", "Outfit", "", "Outfit prompt")
+
+        with patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}):
+            # 1) Generic OAuth login message accepted; concurrent threads recover their own images accurately
+            oauth_auth = {"logged_in": True, "resolved_path": "codex", "detail": "Logged in using OAuth"}
+            with patch("anime_bday.codex_runner.check_codex_auth", return_value=oauth_auth), patch(
+                "anime_bday.codex_runner._run_codex_exec",
+                side_effect=fake_exec_builder("thread_alpha", (240, 20, 40), "thread_noise", (10, 200, 30)),
+            ):
+                out1 = _render_single(panel1, [], stage_a, db=self.db, root=run_dir, char=char, mock=False)
+            with Image.open(out1) as im1:
+                self.assertEqual(im1.getpixel((10, 10)), (240, 20, 40))
+
+            with patch("anime_bday.codex_runner.check_codex_auth", return_value=oauth_auth), patch(
+                "anime_bday.codex_runner._run_codex_exec",
+                side_effect=fake_exec_builder("thread_beta", (30, 80, 240), "thread_alpha", (240, 20, 40)),
+            ):
+                out2 = _render_single(panel2, [], stage_b, db=self.db, root=run_dir, char=char, mock=False)
+            with Image.open(out2) as im2:
+                self.assertEqual(im2.getpixel((10, 10)), (30, 80, 240))
+
+            # 2) Explicit API-key CLI status MUST be rejected
+            apikey_auth = {"logged_in": True, "resolved_path": "codex", "detail": "Logged in with API key"}
+            with patch("anime_bday.codex_runner.check_codex_auth", return_value=apikey_auth):
+                with self.assertRaises(RuntimeError):
+                    _subscription_exec(self.db, run_dir, "test", [])
+
+            # 3) Generic "Logged in" with api_key stored in auth.json MUST be rejected
+            codex_home.mkdir(parents=True, exist_ok=True)
+            (codex_home / "auth.json").write_text(json.dumps({"auth_mode": "api_key"}), encoding="utf-8")
+            generic_auth = {"logged_in": True, "resolved_path": "codex", "detail": "Logged in"}
+            with patch("anime_bday.codex_runner.check_codex_auth", return_value=generic_auth):
+                with self.assertRaises(RuntimeError):
+                    _subscription_exec(self.db, run_dir, "test", [])
+
+    def test_reconcile_image_swaps_rolls_back_missing_webp_and_isolates_corrupt_run(self) -> None:
+        from anime_bday.codex_runner import reconcile_image_swaps
+
+        # Run A: PNG was already overwritten with v2, but new.webp vanished from staging -> must roll back to v1 from previous/
+        rid_ok = self._insert_run("2026-04-07_frieren_swap_ok", mode="auto", status="completed", published=1)
+        dir_ok = self.cfg.data_path / "runs" / rid_ok
+        v1_png_digest = _write_png(dir_ok / "previous/panel_03_1.png", (10, 180, 90))
+        v1_webp_path = dir_ok / "previous/panel_03_1.webp"
+        v1_webp_path.parent.mkdir(parents=True, exist_ok=True)
+        with Image.new("RGB", (64, 64), (10, 180, 90)) as im:
+            im.save(v1_webp_path, "WEBP")
+        v1_webp_digest = hashlib.sha256(v1_webp_path.read_bytes()).hexdigest()[:16]
+
+        # Simulate partial swap: current panel_03.png already replaced with v2, staging missing new.webp
+        v2_digest = _write_png(dir_ok / "panels/panel_03.png", (250, 50, 50))
+        (dir_ok / "thumbs/panel_03.webp").parent.mkdir(parents=True, exist_ok=True)
+        (dir_ok / "thumbs/panel_03.webp").write_bytes(v1_webp_path.read_bytes())
+        (dir_ok / ".staging/swap1").mkdir(parents=True, exist_ok=True)
+
+        cp_ok = default_checkpoints()
+        cp_ok["panels"]["3"] = {"version": 1, "cover_version": 1, "image_sha256": v1_png_digest, "thumb_sha256": v1_webp_digest}
+        cp_ok["pending_swap"] = {
+            "panel_index": 3,
+            "old_version": 1,
+            "new_version": 2,
+            "new_sha256": v2_digest,
+            "staging_dir": ".staging/swap1",
+            "image_path": "panels/panel_03.png",
+            "thumb_path": "thumbs/panel_03.webp",
+            "status": "generated",
+            "history": None,
+            "record": {"version": 2, "image_sha256": v2_digest, "thumb_sha256": "deadbeef00000000"},
+            "prompt": "p",
+            "refs": [],
+            "style": "classic_cel",
+        }
+
+        # Run B: Completely missing both staging AND archive -> must fail in isolation without blocking Run A!
+        rid_bad = self._insert_run("2026-04-07_frieren_swap_bad", mode="auto", status="completed", published=1)
+        dir_bad = self.cfg.data_path / "runs" / rid_bad
+        (dir_bad / ".staging/swap2").mkdir(parents=True, exist_ok=True)
+        cp_bad = default_checkpoints()
+        cp_bad["panels"]["1"] = {"version": 1, "cover_version": 1, "image_sha256": "aaaa1111bbbb2222", "thumb_sha256": "cccc3333dddd4444"}
+        cp_bad["pending_swap"] = {
+            "panel_index": 1,
+            "old_version": 1,
+            "new_version": 2,
+            "new_sha256": "9999999999999999",
+            "staging_dir": ".staging/swap2",
+            "image_path": "panels/panel_01.png",
+            "thumb_path": "thumbs/panel_01.webp",
+            "status": "generated",
+            "history": None,
+            "record": {"version": 2, "image_sha256": "9999999999999999", "thumb_sha256": "8888888888888888"},
+            "prompt": "p",
+            "refs": [],
+            "style": "classic_cel",
+        }
+
+        stamp = self.now.isoformat()
+        with self.db.connection() as conn:
+            conn.execute("UPDATE runs SET checkpoints_json=? WHERE id=?", (dump_checkpoints(cp_ok), rid_ok))
+            conn.execute(
+                """INSERT INTO panels(run_id,panel_index,image_path,thumb_path,visibility,status,version,updated_at)
+                   VALUES(?,3,'panels/panel_03.png','thumbs/panel_03.webp','hidden','generated',1,?)""",
+                (rid_ok, stamp),
+            )
+            conn.execute("UPDATE runs SET checkpoints_json=? WHERE id=?", (dump_checkpoints(cp_bad), rid_bad))
+            conn.execute(
+                """INSERT INTO panels(run_id,panel_index,image_path,thumb_path,visibility,status,version,updated_at)
+                   VALUES(?,1,'panels/panel_01.png','thumbs/panel_01.webp','hidden','generated',1,?)""",
+                (rid_bad, stamp),
+            )
+
+        failed = reconcile_image_swaps(self.db)
+        self.assertEqual(failed, [rid_bad])
+
+        # Run A was cleanly rolled back to v1 from previous/
+        self.assertEqual(hashlib.sha256((dir_ok / "panels/panel_03.png").read_bytes()).hexdigest()[:16], v1_png_digest)
+        self.assertEqual(hashlib.sha256((dir_ok / "thumbs/panel_03.webp").read_bytes()).hexdigest()[:16], v1_webp_digest)
+        with self.db.connection() as conn:
+            cp_after = load_checkpoints(conn.execute("SELECT checkpoints_json FROM runs WHERE id=?", (rid_ok,)).fetchone()[0])
+            self.assertIsNone(cp_after["pending_swap"])
+            self.assertEqual(conn.execute("SELECT artifacts_dirty FROM runs WHERE id=?", (rid_ok,)).fetchone()[0], 1)
+
 
 class M2AdaptiveGridAndRebuilderTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -634,6 +812,120 @@ class M2AdaptiveGridAndRebuilderTests(unittest.TestCase):
             p2_hist = json.loads(conn.execute("SELECT history_json FROM panels WHERE run_id=? AND panel_index=2", (run_id,)).fetchone()[0])
         self.assertEqual(p1_hist, [])
         self.assertEqual(len(p2_hist), 1)
+
+    def test_compose_adaptive_grid_composites_transparent_rgba_onto_clean_and_poster_backgrounds(self) -> None:
+        from PIL import ImageColor
+        from anime_bday.grid_composer import compose_adaptive_grid
+
+        char = CharacterInfo("anilist", "5001", "Frieren", name_zh="芙莉莲", birthday_month=4, birthday_day=7)
+        rgba_path = self.root / "transparent.png"
+        img = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+        # Paint opaque center square only, leaving corners fully transparent
+        for x in range(32, 96):
+            for y in range(32, 96):
+                img.putpixel((x, y), (255, 60, 120, 255))
+        img.save(rgba_path, format="PNG")
+        img.close()
+
+        out_dir = self.root / "rgba_out"
+        clean_p, poster_p = out_dir / "clean.png", out_dir / "poster.png"
+        clean_t, poster_t = out_dir / "clean.webp", out_dir / "poster.webp"
+        compose_adaptive_grid(
+            [{"index": 1, "time_label": "07:30", "title_zh": "透明图", "image_path": rgba_path}],
+            output_clean=clean_p,
+            output_poster=poster_p,
+            output_clean_thumb=clean_t,
+            output_poster_thumb=poster_t,
+            character=char,
+            grid_cfg=self.cfg.grid,
+            date_str="2026-04-07",
+        )
+        tile = self.cfg.grid.tile_size
+        clean_gap = self.cfg.grid.clean_gap
+        poster_gap = self.cfg.grid.poster_gap
+        poster_header = max(54, tile // 4)
+        with Image.open(clean_p) as cim:
+            # Top-left corner of the tile itself must match clean_bg_color (not black!)
+            self.assertEqual(cim.getpixel((clean_gap + 2, clean_gap + 2)), ImageColor.getrgb(self.cfg.grid.clean_bg_color))
+        with Image.open(poster_p) as pim:
+            self.assertEqual(
+                pim.getpixel((poster_gap + 2, poster_header + poster_gap + 2)),
+                ImageColor.getrgb(self.cfg.grid.poster_bg_color),
+            )
+
+    def test_rebuilder_discards_stale_build_on_concurrent_visibility_tightening_and_retries(self) -> None:
+        from anime_bday.grid_composer import ArtifactRebuilder, compose_adaptive_grid, invalidate_scopes
+
+        run_id = "2026-04-07_frieren_concurrent_c1"
+        run_dir = self._seed_completed_run(run_id, published=1, include_cover=0)
+        rebuilder = ArtifactRebuilder(self.db)
+        rebuilder.rebuild_run(run_id)
+
+        # Case 1: Mid-rebuild visibility tightening -> first pass detects stale & retries once, excluding panel 9!
+        calls = 0
+
+        def mutate_on_first_compose(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                with self.db.connection() as conn:
+                    invalidate_scopes(conn, run_id, ("public", "members"))
+                    conn.execute(
+                        "UPDATE panels SET visibility='hidden', scheduled_visibility='hidden' WHERE run_id=? AND panel_index=9",
+                        (run_id,),
+                    )
+            return compose_adaptive_grid(*args, **kwargs)
+
+        with patch("anime_bday.grid_composer.compose_adaptive_grid", side_effect=mutate_on_first_compose):
+            # Trigger rebuild after marking panel 8 members-only so compose runs
+            with self.db.connection() as conn:
+                invalidate_scopes(conn, run_id, ("public",))
+                conn.execute(
+                    "UPDATE panels SET visibility='members', scheduled_visibility='members' WHERE run_id=? AND panel_index=8",
+                    (run_id,),
+                )
+            res = rebuilder.rebuild_run(run_id)
+
+        self.assertEqual(res.get("artifacts_dirty"), 0)
+        self.assertFalse(res.get("stale"))
+        with self.db.connection() as conn:
+            r_after = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+        with zipfile.ZipFile(run_dir / r_after["bundle_members_zip_path"], "r") as zf:
+            names = set(zf.namelist())
+            self.assertIn("panels/panel_08.png", names)
+            self.assertNotIn("panels/panel_09.png", names)
+
+        # Case 2: Consecutive mutations on BOTH first pass AND retry -> stays dirty, invalidated pointers NOT restored!
+        # Note: public and members sets differ here (panel 8 is members-only), so each pass invokes compose twice.
+        panel_to_hide = iter([7, 6, 4, 3])
+
+        def mutate_every_compose(*args, **kwargs):
+            idx = next(panel_to_hide, None)
+            if idx is not None:
+                with self.db.connection() as conn:
+                    invalidate_scopes(conn, run_id, ("public", "members"))
+                    conn.execute(
+                        "UPDATE panels SET visibility='hidden', scheduled_visibility='hidden' WHERE run_id=? AND panel_index=?",
+                        (run_id, idx),
+                    )
+            return compose_adaptive_grid(*args, **kwargs)
+
+        with patch("anime_bday.grid_composer.compose_adaptive_grid", side_effect=mutate_every_compose):
+            with self.db.connection() as conn:
+                invalidate_scopes(conn, run_id, ("public", "members"))
+                conn.execute(
+                    "UPDATE panels SET visibility='hidden', scheduled_visibility='hidden' WHERE run_id=? AND panel_index=5",
+                    (run_id,),
+                )
+            res_stale = rebuilder.rebuild_run(run_id)
+
+        self.assertTrue(res_stale.get("stale"))
+        self.assertEqual(res_stale.get("artifacts_dirty"), 1)
+        with self.db.connection() as conn:
+            r_dirty = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+        self.assertEqual(r_dirty["artifacts_dirty"], 1)
+        self.assertEqual(r_dirty["grid_public_clean_path"], "")
+        self.assertEqual(r_dirty["bundle_members_zip_path"], "")
 
 
 if __name__ == "__main__":

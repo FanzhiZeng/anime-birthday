@@ -176,13 +176,28 @@ class M2SchedulerTests(unittest.TestCase):
 
         j1 = svc.enqueue_job("generate_stage_a", run_id="run-q1", character_id=1)
         j2 = svc.enqueue_job("generate_stage_a", run_id="run-q2", character_id=2)
-        self.assertTrue(done_evt.wait(timeout=5.0), "Queued jobs did not finish in time")
+        self.assertTrue(done_evt.wait(timeout=5.0), "Queued jobs did not finish callback execution in time")
         self.assertEqual(max_active, 1, "job_concurrency MUST strictly be 1")
         self.assertEqual(executed, ["run-q1", "run-q2"])
 
-        with self.db.connection() as conn:
-            statuses = dict(conn.execute("SELECT id, status FROM jobs WHERE id IN (?,?)", (j1, j2)))
-        self.assertEqual(statuses, {j1: "completed", j2: "completed"})
+        deadline = time.monotonic() + 5.0
+        last_rows: dict[str, tuple[str, str]] = {}
+        while time.monotonic() < deadline:
+            with self.db.connection() as conn:
+                rows = conn.execute(
+                    "SELECT id, status, error FROM jobs WHERE id IN (?,?)", (j1, j2)
+                ).fetchall()
+            last_rows = {r["id"]: (r["status"], r["error"]) for r in rows}
+            for jid, (st, err) in last_rows.items():
+                if st in ("failed", "interrupted", "cancelled"):
+                    self.fail(f"Job {jid} ended in terminal non-completed state {st!r}: {err}")
+            if last_rows.get(j1, ("", ""))[0] == "completed" and last_rows.get(j2, ("", ""))[0] == "completed":
+                break
+            time.sleep(0.02)
+        else:
+            self.fail(f"Timed out waiting for jobs to commit completed status; last observed: {last_rows}")
+
+        self.assertEqual({jid: st for jid, (st, _) in last_rows.items()}, {j1: "completed", j2: "completed"})
 
     def test_startup_reconcile_recovers_interrupted_and_rebuilds_dirty_artifacts_independently(self) -> None:
         from anime_bday.scheduler import SchedulerService
@@ -362,6 +377,81 @@ class M2SchedulerTests(unittest.TestCase):
         svc.tick_notifications(datetime(2026, 4, 7, 8, 5, tzinfo=SHANGHAI))
         self.assertEqual(sent_dates, ["2026-04-07"])
 
+    def test_daily_notification_still_fires_when_auto_advance_generation_is_paused(self) -> None:
+        from anime_bday.scheduler import SchedulerService
+
+        sent_dates: list[str] = []
+        svc = SchedulerService(
+            self.db,
+            notifier_fn=lambda db, target_date, **kwargs: (sent_dates.append(target_date), {"emails_sent": 1})[1],
+        )
+        self._seed_run_with_panels("run-pub-paused", date_str="2026-04-07", published=1, publish_at=None)
+        with self.db.connection() as conn:
+            conn.execute("UPDATE panels SET visibility='public' WHERE run_id='run-pub-paused'")
+            conn.execute("UPDATE scheduler_settings SET enabled=0 WHERE id=1")
+
+        # Advance generation is paused (enabled=0), so tick_advance_generation is a no-op
+        adv = svc.tick_advance_generation(datetime(2026, 4, 6, 3, 5, tzinfo=SHANGHAI))
+        self.assertEqual(adv["enqueued"], 0)
+
+        # Today's published public run STILL gets notified on schedule
+        svc.tick_notifications(datetime(2026, 4, 7, 8, 0, tzinfo=SHANGHAI))
+        self.assertEqual(sent_dates, ["2026-04-07"])
+
+    def test_linked_generation_request_reverts_to_approved_on_job_failure_and_restart(self) -> None:
+        from anime_bday.scheduler import SchedulerService
+
+        stamp = self.now.isoformat()
+        self._seed_run_with_panels("run-req-fail", status="completed", published=1, publish_at=None)
+        with self.db.connection() as conn:
+            member_id = create_user(conn, "member1", "pw123", "member", stamp)
+            req_fail_id = conn.execute(
+                """INSERT INTO generation_requests(request_type,character_id,run_id,panel_index,
+                                                   requested_by,comment,status,created_at,updated_at)
+                   VALUES('redraw_panel',1,'run-req-fail',3,?,'fix hand','approved',?,?)""",
+                (member_id, stamp, stamp),
+            ).lastrowid
+            req_crash_id = conn.execute(
+                """INSERT INTO generation_requests(request_type,character_id,run_id,panel_index,
+                                                   requested_by,comment,status,created_at,updated_at)
+                   VALUES('redraw_panel',1,'run-req-fail',4,?,'fix eyes','running',?,?)""",
+                (member_id, stamp, stamp),
+            ).lastrowid
+            conn.execute(
+                """INSERT INTO jobs(id,job_type,run_id,character_id,request_id,status,payload_json,created_at,started_at)
+                   VALUES('job-crashed','redraw_panel','run-req-fail',1,?,'running','{"panel_index":4}',?,?)""",
+                (req_crash_id, stamp, stamp),
+            )
+
+        # 1) Crash recovery reverts running request back to approved & marks job interrupted
+        svc = SchedulerService(
+            self.db,
+            redraw_fn=lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("Simulated redraw failure")),
+        )
+        svc.startup_reconcile()
+        with self.db.connection() as conn:
+            self.assertEqual(conn.execute("SELECT status FROM jobs WHERE id='job-crashed'").fetchone()[0], "interrupted")
+            self.assertEqual(
+                conn.execute("SELECT status FROM generation_requests WHERE id=?", (req_crash_id,)).fetchone()[0],
+                "approved",
+            )
+
+        # 2) Failed job execution records failed job & reverts linked request to approved for retry
+        jid = svc.enqueue_job(
+            "redraw_panel",
+            run_id="run-req-fail",
+            character_id=1,
+            request_id=req_fail_id,
+            payload={"panel_index": 3, "prompt": "fix hand"},
+        )
+        self.assertTrue(svc.run_next_job())
+        with self.db.connection() as conn:
+            job_row = conn.execute("SELECT status, error FROM jobs WHERE id=?", (jid,)).fetchone()
+            req_status = conn.execute("SELECT status FROM generation_requests WHERE id=?", (req_fail_id,)).fetchone()[0]
+        self.assertEqual(job_row["status"], "failed")
+        self.assertIn("Simulated redraw failure", job_row["error"])
+        self.assertEqual(req_status, "approved")
+
 
 class M2NotifierTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -495,6 +585,34 @@ class M2NotifierTests(unittest.TestCase):
         wh_text = json.dumps(webhook_calls[0][1], ensure_ascii=False)
         self.assertIn("芙莉莲", wh_text)
         self.assertNotIn("草稿角色", wh_text)
+
+    def test_notifier_guards_missing_smtp_from_and_missing_site_url(self) -> None:
+        from anime_bday.notifier import send_daily_notifications
+
+        # Missing both SMTP_FROM and SMTP_USER -> clean error, no TypeError crash
+        env_no_sender = {
+            "SMTP_HOST": "smtp.example.org",
+            "SMTP_PORT": "465",
+            "SMTP_USER": "",
+            "SMTP_PASS": "",
+            "SMTP_FROM": "",
+            "WEBHOOK_FEISHU_URL": "",
+            "WEBHOOK_WECHAT_URL": "",
+            "WEBHOOK_DINGTALK_URL": "",
+            "WEBHOOK_TELEGRAM_BOT_TOKEN": "",
+            "WEBHOOK_TELEGRAM_CHAT_ID": "",
+        }
+        with patch.dict(os.environ, env_no_sender):
+            res1 = send_daily_notifications(self.db, target_date="2026-04-07", site_url="https://bday.example.org")
+        self.assertEqual(res1["emails_sent"], 0)
+        self.assertIn("smtp_from_missing", res1["errors"])
+
+        # Missing site_url with unsubscribe tokens -> clean error, avoids broken relative unsubscribe links
+        env_no_site = {**env_no_sender, "SMTP_FROM": "bot@example.org"}
+        with patch.dict(os.environ, env_no_site):
+            res2 = send_daily_notifications(self.db, target_date="2026-04-07", site_url="")
+        self.assertEqual(res2["emails_sent"], 0)
+        self.assertIn("site_url_missing", res2["errors"])
 
 
 if __name__ == "__main__":
