@@ -67,11 +67,13 @@ anime-birthday/
 
 ## 3. 分阶段里程碑与双模型协作分工
 
-### 协作铁律（Antigravity ↔ GPT 6.2 astra）
+### 协作铁律（开发与测试分离：GPT 6.2 astra 开发 ↔ Antigravity 审阅与测试）
 
-1. **契约先行，严禁私自改字段**：表列名以 `docs/02_database_and_storage_spec.md` 为准，API 路由与 JSON 字段以 `docs/03_api_and_frontend_contract.md` 为准。确实需要微调时，必须先改文档并记录在交接说明中。
-2. **先单人打稳地基（M1），再双轨零冲突并行（M2-A + M2-B）**：避免两个模型同时修改 `db.py`、`config.py` 等基础文件。
-3. **测试即交接门禁**：每个阶段完成后，必须先在 WSL 或本地跑通全量 `unittest`（零失败、零跳坑），再把改动 commit 并交棒。
+1. **角色分离（测开分离）**：
+   - **GPT 6.2 astra（主力开发）**：负责按 `docs/01~04` 实现各里程碑生产代码并在独立分支提交（无需自行编写大规模单元测试，可保留最小自检）。
+   - **Antigravity（独立 Code Review + 单元测试负责人）**：负责按契约逐行 Review 代码，输出问题清单到 `review.md`，并在对应分支独立编写和运行全面单元测试/边界测试（`tests/`），确保开发者不“自审自测”。
+2. **契约先行，严禁私自改字段**：表列名以 `docs/02_database_and_storage_spec.md` 为准，API 路由与 JSON 字段以 `docs/03_api_and_frontend_contract.md` 为准。确实需要微调时，必须先改文档并记录在交接说明中。
+3. **测试即合并门禁**：每个里程碑须经 Antigravity Review 通过且独立编写的全量 `unittest` 在本地/WSL 全部通过后，再合并回 `main`。
 
 ---
 
