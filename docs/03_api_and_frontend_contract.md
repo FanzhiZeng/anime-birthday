@@ -105,7 +105,7 @@
 | `POST /api/requests/generate` | Member+ | `{"character_id": 12, "style_preset": "classic_cel", "comment": "想要樱花氛围"}` | `201` 创建 `generate_character` 申请（同角色已有待审批申请时返回 `409`） |
 | `POST /api/requests/redraw` | Member+ | `{"run_id": "...", "panel_index": 3, "comment": "左手多了一根手指，改成双手捧蛋糕"}` | `201` 创建 `redraw_panel` 申请（仅允许针对该用户可见的 `panel_index` 提交） |
 | `GET /api/requests/mine` | Member+ | — | 返回当前用户提交的申请历史与状态 |
-| `GET /api/jobs` | Member+ | `?limit=20` | 返回持久化任务队列（排队中、运行中、最近完成）与实时 `progress`（阶段、百分比、各格状态） |
+| `GET /api/jobs` | Member+ | `?limit=20` | 返回持久化任务队列（排队中、运行中、最近完成）与实时 `progress`（阶段、百分比、各格状态）。管理员任务项另含 `character_id`，供队列链接到该套作品。 |
 
 ### 3.4 管理员接口（全部严格要求 `role == "admin"`）
 
@@ -123,7 +123,7 @@
 | | `DELETE /api/admin/runs/{run_id}` | 删除指定套图及磁盘目录（运行中任务或切换写锁期间禁止删除返回 `409 RUN_BUSY`） |
 | **单格重绘** | `POST /api/admin/runs/{run_id}/redraw` | `multipart/form-data`：`panel_index` (`0..9`), `prompt`, `style_preset`(可选，仅封面), `ref_paths_json`(勾选列表), `upload_ref`(可选新上传参考图文件, 限 10MB, PNG/JPEG/WebP), `request_id`(可选，关联采纳的会员申请) → `202` 入队。**若套图已发布，入队即自动将该格设为 `hidden` 并触发独立衍生物重建，重绘完成后保持 `hidden` 等待管理员审阅后手动恢复可见**；封面重绘只更新索引 0，已有九格继续有效，管理员可另行指定某格重绘。同格已在重绘时返回 `409 RUN_BUSY` |
 | **单图可见性** | `PATCH /api/admin/runs/{run_id}/panels/{panel_index}/visibility` | `{"visibility": "public|members|hidden", "scheduled_visibility": "public|members|hidden"}` → **同步落库 + 独立 `ArtifactRebuilder` 重建**（默认等待轻量重建完成返回 `200` 及最新产物与 `artifacts_dirty`；不阻塞于 Codex 生图队列）。草稿更新 `scheduled_visibility`；已发布图收紧权限时在事务内立即停用受影响单图及旧派生指针并置 `artifacts_dirty=1`（重建期间或失败后，原本有权但暂缺有效产物的请求返回 `404`，越权请求返回 `403`），全部替代文件校验通过且输入签名未变时一次原子切换。可见性提交后若重建失败或重试后产物仍过期，返回 `503 ARTIFACT_REBUILD_FAILED`。`error.detail` 包含 `visibility_saved: true`、`artifacts_dirty: 1` 与 `retry_url`；客户端向该 URL 发 `POST` 重试重建 |
-| **审批队列** | `GET /api/admin/requests` | `?status=pending` 返回所有待审批/历史申请（附带原图缩略图、原 Prompt、申请者信息） |
+| **审批队列** | `GET /api/admin/requests` | `?status=pending` 返回所有待审批/历史申请（附带原图缩略图、原 Prompt、申请者信息）。申请项包含 `character_name`；`pending_runs` 列出待确认封面和待最终审批的套图，包含 `id`、`character_id`、`character_name`、`date_str` 与 `status`，可直接进入角色审阅页。 |
 | | `POST /api/admin/requests/{id}/approve` | 对 `generate_character` 直接创建 manual/auto run 入队；对 `redraw_panel` 可传修订后 `prompt` 或在前端带入重绘弹窗提交 `redraw` 接口 |
 | | `POST /api/admin/requests/{id}/reject` | `{"review_note": "..."}` 驳回申请 |
 | **定时与通知** | `GET /api/admin/scheduler` | 获取 `scheduler_settings`、下次触发时间、当前心跳健康状态 |
@@ -139,6 +139,8 @@
 ---
 
 ## 4. 前端模块化 SPA 架构与现代 Web 规范
+
+`GET /` 返回应用的 HTML 入口。`HEAD /` 同样返回 `200`、HTML 媒体类型和页面的 `Content-Length`，响应体为空，可用于部署探测。
 
 ### 4.1 原生 ES Modules 目录结构（零构建工具，禁止写 2000 行单文件）
 

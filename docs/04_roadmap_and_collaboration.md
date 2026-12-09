@@ -168,6 +168,15 @@ M1 合并后，可将后端核心拆为完全不重叠的两条轨道，由 **An
   - 部署脚本补充 2GB Swap 自动检测与引导、`uvicorn --workers 1`、`sqlite3 .backup` 备份脚本。
 - **验收门禁**：在 WSL 启动服务进行完整人工/浏览器走查（桌面 + 手机视口、三角色切换、真实 Codex 订阅测试 `batch_session` 跑 1 套完整角色）。
 
+#### M4 前端与部署契约（已落盘至 `gemini/v4-test` 的 TDD 验收测试）
+
+`tests/test_m4_frontend_and_deploy.py` 独立验证 M4 的前端模块化架构、现代 Web 规范、API 对齐与 1c2g 部署脚本（不锁死内部 JS 函数名或配色样式），GPT 开发 M4 时请对齐：
+
+- **SPA 入口**：`GET /` 直接返回 `200 text/html`（`anime_bday/web/static/index.html`，移除 M3 临时 `/api/home` 重定向），且严格遵守 `script-src 'self'` CSP（零内联 `<script>`、零 `on*=` 事件属性、零外部 CDN 引用）。
+- **模块化目录与导入图**：按 `docs/03` §4.1 拆分 `css/{tokens,base,components,pages}.css` 与 `js/{main,api,store,router}.js`、`js/components/{carousel,dialog,lightbox,redraw_modal,job_banner}.js`、`js/pages/{home,today,character,admin}.js`，所有模块自 `main.js` 可达、通过 `node --check` 语法检查且单文件不超过 1000 行。
+- **Modern Web Guidance 与零 XSS**：原生 `<dialog>` + `.showModal()`（不手写 `role="dialog"` / `aria-modal`、不锁 `html`/`body` 滚动，用 `dialog:modal` & `dialog::backdrop` 的 `overscroll-behavior: contain`、`closedby="any"`/`"none"` + Safari `closedBy` 坐标回退 + `returnValue = ''`、原生 `popover`）；原生 Scroll-Snap 轮播（`scroll-snap-type: x mandatory`、`overscroll-behavior-x: contain`、`scroll-behavior: smooth` 仅置于 `@media (prefers-reduced-motion: no-preference)`、`scrollend` + `scroll` 回退）；图片 `fetchpriority="high"/"low"`、`loading="lazy"` 与 `aspect-ratio`；严禁 `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`eval`；主页与角色页支持 `social_copy_zh` 复制（`navigator.clipboard` + `execCommand` 兜底）。
+- **1c2g 部署与备份**：`deploy/setup_linux.sh` 校验/引导 2GB Swap 并更新为 `ADMIN_USER`/`ADMIN_PASS`（移除旧 `WEB_AUTH_*`）；新增 `deploy/backup_db.sh` 使用 SQLite 在线 `.backup`；`README.md` 补齐 1c2g 上线步骤（Swap、`WEB_COOKIE_SECURE`、`anime-bday-sync`、`backup_db.sh`）。
+
 ---
 
 ## 4. 每次模型交接标准模板

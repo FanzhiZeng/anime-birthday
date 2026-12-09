@@ -8,7 +8,8 @@ from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException
 from starlette.staticfiles import StaticFiles
@@ -20,6 +21,20 @@ from anime_bday.web import routes_admin, routes_member, routes_public
 from anime_bday.web.deps import ApiError
 
 STATIC = Path(__file__).with_name("static")
+
+
+class GalleryStaticFiles(StaticFiles):
+    """Send small UI text assets in one response; retain Starlette's path and cache checks."""
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        if isinstance(response, FileResponse) and Path(response.path).suffix in {".css", ".js", ".html"}:
+            headers = dict(response.headers)
+            headers.pop("accept-ranges", None)
+            content = b"" if scope["method"] == "HEAD" else await run_in_threadpool(Path(response.path).read_bytes)
+            return Response(content, status_code=response.status_code, headers=headers)
+        return response
+
+
 HEADERS = {
     "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
     "Referrer-Policy": "strict-origin-when-cross-origin",
@@ -161,11 +176,17 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = False, 
     api.include_router(routes_public.router)
     api.include_router(routes_member.router)
     api.include_router(routes_admin.router)
-    api.mount("/static", StaticFiles(directory=STATIC), name="static")
+    api.mount("/static", GalleryStaticFiles(directory=STATIC), name="static")
 
     @api.get("/", include_in_schema=False)
-    def index():
-        return RedirectResponse("/api/home")
+    @api.head("/", include_in_schema=False)
+    def index(request: Request):
+        path = STATIC / "index.html"
+        headers = {"Cache-Control": "no-cache"}
+        if request.method == "HEAD":
+            headers["Content-Length"] = str(path.stat().st_size)
+            return HTMLResponse(headers=headers)
+        return HTMLResponse(path.read_bytes(), headers=headers)
 
     return api
 

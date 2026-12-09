@@ -19,7 +19,7 @@ from anime_bday.codex_runner import check_codex_auth
 from anime_bday.config import AppConfig, load_config
 from anime_bday.pipeline import run_pipeline
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_DIR = Path(__file__).resolve().parent / "legacy"
 
 
 class JobRegistry:

@@ -108,6 +108,7 @@ def jobs(request: Request, limit: int = Query(20, ge=1, le=100), user=Depends(me
             entry["progress"] = {k: progress[k] for k in ("stage", "percent", "completed_panels", "total_panels",
                                                           "panel_states") if k in progress}
             if user["role"] == "admin":
+                entry["character_id"] = row["character_id"]
                 entry["error"] = row["error"]
             result.append(entry)
     return {"jobs": result}
