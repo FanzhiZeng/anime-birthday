@@ -7,6 +7,7 @@ without locking arbitrary internal JS symbol names or visual theme styling.
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 import os
@@ -581,6 +582,92 @@ class M4FrontendContractTests(unittest.TestCase):
                         self.assertNotIn("第一版完整文案", raw_text)
                         self.assertNotIn("第二版更新文案", raw_text)
 
+    def test_head_root_and_m4_admin_pending_runs_and_job_character_id_contract(self) -> None:
+        # 1) HEAD / mirrors GET / status, content-type, exact Content-Length, CSP, and empty body
+        get_root = self.client.get("/")
+        head_root = self.client.head("/")
+        self.assertEqual(get_root.status_code, 200)
+        self.assertEqual(head_root.status_code, 200)
+        self.assertEqual(head_root.content, b"")
+        self.assertIn("text/html", head_root.headers.get("content-type", "").lower())
+        self.assertEqual(int(head_root.headers["content-length"]), len(get_root.content))
+        self.assertIn("default-src 'self'", head_root.headers.get("content-security-policy", ""))
+
+        # 2) Seed character, pending runs (awaiting_cover_confirm + manual completed unapproved), member request & job
+        db: Database = self.app.state.db
+        stamp = self.fixed_now.isoformat()
+        with db.connection() as conn:
+            member_id = create_user(conn, "friend1", "friend-pass-123", "member", stamp)
+        sync_index(
+            db,
+            [
+                CharacterInfo("anilist", "9201", "Frieren", name_zh="芙莉莲", series_zh="葬送的芙莉莲", birthday_month=4, birthday_day=7, gender="Female", favourites=25000),
+            ],
+        )
+        with db.connection() as conn:
+            char_id = conn.execute("SELECT id FROM characters WHERE anilist_id=9201").fetchone()[0]
+            cp = dump_checkpoints(default_checkpoints())
+            conn.execute(
+                """INSERT INTO runs(id,character_id,date_str,birthday_mmdd,style_preset,mode,engine,
+                                    status,cover_confirmed,published,checkpoints_json,created_at,updated_at)
+                   VALUES('2026-04-07_frieren_cover',?,'2026-04-07','04-07','classic_cel','manual','codex-mock',
+                          'awaiting_cover_confirm',0,0,?,?,?)""",
+                (char_id, cp, stamp, stamp),
+            )
+            conn.execute(
+                """INSERT INTO runs(id,character_id,date_str,birthday_mmdd,style_preset,mode,engine,
+                                    status,cover_confirmed,published,checkpoints_json,created_at,updated_at)
+                   VALUES('2026-04-07_frieren_done',?,'2026-04-07','04-07','classic_cel','manual','codex-mock',
+                          'completed',1,0,?,?,?)""",
+                (char_id, cp, stamp, stamp),
+            )
+            conn.execute(
+                """INSERT INTO jobs(id,job_type,run_id,character_id,created_by,status,payload_json,progress_json,created_at)
+                   VALUES('job_m4_check','generate_stage_a','2026-04-07_frieren_cover',?,?,'queued','{}','{}',?)""",
+                (char_id, member_id, stamp),
+            )
+
+        # Member submits generate request and checks /api/jobs does NOT expose admin-only fields
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login",
+                json_body={"username": "friend1", "password": "friend-pass-123"},
+                headers={"Sec-Fetch-Site": "same-origin"},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/requests/generate",
+                json_body={"character_id": char_id, "style_preset": "classic_cel", "comment": "想要樱花风"},
+                headers={"Sec-Fetch-Site": "same-origin"},
+            ).status_code,
+            201,
+        )
+        member_jobs = self.client.get("/api/jobs").json()["jobs"]
+        self.assertEqual(len(member_jobs), 1)
+        self.assertNotIn("character_id", member_jobs[0])
+
+        # Admin sees character_name + pending_runs in /api/admin/requests and character_id in /api/jobs
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login",
+                json_body={"username": "admin", "password": "admin-pass-123"},
+                headers={"Sec-Fetch-Site": "same-origin"},
+            ).status_code,
+            200,
+        )
+        req_resp = self.client.get("/api/admin/requests?status=pending").json()
+        self.assertEqual(len(req_resp["requests"]), 1)
+        self.assertEqual(req_resp["requests"][0]["character_name"], "芙莉莲")
+        pending_ids = {r["id"]: r for r in req_resp["pending_runs"]}
+        self.assertEqual(set(pending_ids.keys()), {"2026-04-07_frieren_cover", "2026-04-07_frieren_done"})
+        self.assertEqual(pending_ids["2026-04-07_frieren_cover"]["character_id"], char_id)
+        self.assertEqual(pending_ids["2026-04-07_frieren_cover"]["character_name"], "芙莉莲")
+
+        admin_jobs = self.client.get("/api/jobs").json()["jobs"]
+        self.assertEqual(admin_jobs[0]["character_id"], char_id)
+
 
 class M4DeployAndOperationsTests(unittest.TestCase):
     """Verify 1c2g cloud VPS deployment scripts, Swap setup, systemd, Caddy, and online SQLite backup."""
@@ -596,6 +683,7 @@ class M4DeployAndOperationsTests(unittest.TestCase):
         self.assertNotIn("WEB_AUTH_USER", text, "Remove obsolete WEB_AUTH_USER from setup_linux.sh")
         self.assertNotIn("WEB_AUTH_PASS", text, "Remove obsolete WEB_AUTH_PASS from setup_linux.sh")
         self.assertIn("uv sync", text)
+        self.assertIn("backup_db.sh", text, "setup_linux.sh should ensure deploy/backup_db.sh is executable")
 
         if os.name != "nt" and shutil.which("bash"):
             proc = subprocess.run(["bash", "-n", str(setup_sh)], capture_output=True, text=True, timeout=10)
@@ -629,6 +717,15 @@ class M4DeployAndOperationsTests(unittest.TestCase):
             "deploy/backup_db.sh must use SQLite online backup (`sqlite3 ... '.backup ...'` or Python `conn.backup(...)`), not raw `cp`",
         )
         self.assertRegex(text, r"anime_bday\.db", "deploy/backup_db.sh must target anime_bday.db")
+        self.assertIn("umask 077", text, "deploy/backup_db.sh should restrict backup snapshot permissions")
+        self.assertIn("BACKUP_KEEP", text, "deploy/backup_db.sh must support retention pruning via BACKUP_KEEP")
+        self.assertIn("PRAGMA quick_check", text, "deploy/backup_db.sh must verify snapshot integrity before pruning")
+        self.assertIn("timeout=30.0", text, "deploy/backup_db.sh should set SQLite busy timeout for active WAL writes")
+        self.assertIn("fcntl.flock", text, "deploy/backup_db.sh should serialize concurrent publication & pruning")
+
+        embedded_py = re.search(r"<<'PY'\r?\n(.*?)\r?\nPY\r?$", text, re.S | re.M)
+        self.assertIsNotNone(embedded_py, "Expected embedded Python block in deploy/backup_db.sh")
+        ast.parse(embedded_py.group(1))
 
         if os.name != "nt" and shutil.which("bash"):
             proc = subprocess.run(["bash", "-n", str(backup_sh)], capture_output=True, text=True, timeout=10)
