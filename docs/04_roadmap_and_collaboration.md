@@ -112,6 +112,22 @@ M1 合并后，可将后端核心拆为完全不重叠的两条轨道，由 **An
   - `notifier.py`：标准库 `urllib` Webhook（飞书/企微/钉钉/Telegram）与 `smtplib` HTML 邮件推送（内嵌 CID 缩略图、大陆中文名、社媒文案、直达链接、退订 Token）。
 - **验收门禁**：模拟自动任务提前 1 天成功生成 → 校验游客/会员不可见 → 管理员把第 3 格 `scheduled_visibility` 改为 `hidden` → 模拟跨 00:00 触发发布 → 校验剩余 8 格自动公开成 8 图合集、第 3 格仍隐藏；Mock SMTP/Webhook 验证发信与防重复触发。另测自动任务零点只有 7/9 张仍为草稿，补齐后发布；手动任务完成后继续待审，审批早于零点则等到零点，审批晚于零点则当时发布。
 
+#### M2 编程接口契约（已落盘至 `gemini/v2-test` 的 TDD 单元测试）
+
+为了实现严格的测开分离，M2 单元测试已预先定义好以下公开模块入口（详见 `tests/test_sync_and_engine.py` 与 `tests/test_scheduler_and_notify.py`），GPT 开发 M2 时请对齐以下签名：
+
+| 模块 | 公开函数 / 类 | 关键职责 |
+| :--- | :--- | :--- |
+| `sync_characters.py` | `ensure_character_zh_enriched(db, character_id, *, allow_network=True, mock=False, avatar_downloader=None)` | 单角色懒加载大陆中文名与 `<=256px` 本地 WebP 头像（幂等） |
+| `sync_characters.py` | `enrich_upcoming_characters(db, *, days=30, today=None, allow_network=True, mock=False)` | 补全未来 N 天女性角色（支持跨年），CLI 支持 `--enrich-days` |
+| `codex_runner.py` | `plan_and_generate_cover(db, run_id, *, mock=False, progress_cb=None)` | Stage A 规划、文案、封面锚点与确认门控 |
+| `codex_runner.py` | `generate_panels_from_cover(db, run_id, *, mock=False, progress_cb=None, batch_gen_fn=None, single_gen_fn=None)` | Stage B（封面为首位 `-i`；`batch_session` 漏图回退 `per_panel`；封面换版不作废旧分镜） |
+| `codex_runner.py` | `redraw_single_panel(db, run_id, panel_index, *, prompt=None, ref_paths=None, style_preset=None, mock=False, progress_cb=None, single_gen_fn=None)` | 单格重绘（独立暂存、归档 `previous/<name>_<ver>.<ext>`、已发布套图保持在线且该格保持 `hidden`） |
+| `grid_composer.py` | `compose_adaptive_grid(images, *, output_clean, output_poster, output_clean_thumb, output_poster_thumb, character, grid_cfg, date_str, include_cover=False)` | `1..10` 张自适应拼图 + `<=480px` WebP 缩略图（流式释放内存） |
+| `grid_composer.py` | `ArtifactRebuilder(db).rebuild_run(run_id)` & `cleanup_previous_versions(db, run_id=None)` | 解耦衍生物重建（双集去重、ZIP 不含 `social_copy_zh`、旧图清理跳过 `pending_swap`） |
+| `scheduler.py` | `SchedulerService(db, *, stage_a_fn=None, stage_b_fn=None, redraw_fn=None, sync_fn=None, rebuilder=None, notifier_fn=None, clock_fn=None)` | `.startup_reconcile()`、`.enqueue_job(...)`、`.start()/.stop()`、`.tick_advance_generation(now)`、`.tick_publish_due(now)`、`.try_publish_run(run_id, *, now, skip_schedule=False)`、`.tick_notifications(now)` |
+| `notifier.py` | `send_daily_notifications(db, *, target_date, site_url="", smtp_factory=None, http_post=None)` & `send_test_notification(...)` | 仅推当日已发布 `public` 寿星、HTML 邮件含退订 Token、Webhook 隔离失败、未配置静默跳过 |
+
 ---
 
 ### Milestone 3：FastAPI 全套路由与安全鉴权层
