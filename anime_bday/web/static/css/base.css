@@ -1,0 +1,162 @@
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 1rem/1.65 var(--sans);
+}
+a {
+  color: inherit;
+  text-underline-offset: 0.22em;
+}
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+button,
+select {
+  cursor: pointer;
+}
+button:disabled {
+  cursor: default;
+  opacity: 0.52;
+}
+button {
+  color: inherit;
+}
+:focus-visible {
+  outline: 3px solid var(--rose);
+  outline-offset: 3px;
+}
+h1,
+h2,
+h3,
+p,
+dl,
+dd {
+  margin: 0;
+}
+h1,
+h2,
+h3 {
+  line-height: 1.28;
+  overflow-wrap: anywhere;
+}
+h1,
+h2 {
+  font-family: var(--serif);
+}
+h1 {
+  font-size: clamp(2.25rem, 5vw, 4.5rem);
+  font-weight: 600;
+  letter-spacing: -0.055em;
+}
+h2 {
+  font-size: clamp(1.5rem, 3vw, 2.3rem);
+  font-weight: 600;
+  letter-spacing: -0.035em;
+}
+h3 {
+  font-size: 1.12rem;
+}
+img {
+  display: block;
+  max-width: 100%;
+}
+p,
+small,
+dd,
+a {
+  overflow-wrap: anywhere;
+}
+input:not([type='checkbox']),
+select,
+textarea {
+  color: var(--ink);
+  background: var(--card);
+  border: 1px solid var(--rule);
+  border-radius: 0.35rem;
+  padding: 0.55rem 0.7rem;
+  min-height: 2.75rem;
+  min-width: 0;
+  max-width: 100%;
+}
+textarea {
+  resize: vertical;
+  width: 100%;
+}
+fieldset {
+  min-width: 0;
+  border: 1px solid var(--rule);
+}
+input[type='checkbox'] {
+  width: 1.2rem;
+  height: 1.2rem;
+  accent-color: var(--accent);
+}
+summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+progress {
+  accent-color: var(--accent);
+  max-width: 100%;
+}
+.frame,
+.mast-inner {
+  width: min(1180px, calc(100% - 2 * clamp(16px, 5vw, 76px)));
+  margin-inline: auto;
+}
+main.frame {
+  min-height: 66vh;
+}
+main:focus {
+  outline: none;
+}
+.page {
+  padding-block: clamp(2rem, 4.5vw, 4rem);
+  display: grid;
+  gap: 1.35rem;
+}
+.muted,
+.bio,
+.series {
+  color: var(--quiet);
+}
+.mono,
+.eyebrow,
+.date-stamp {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.eyebrow,
+.date-stamp {
+  font-size: 0.78rem;
+  letter-spacing: 0.08em;
+  font-weight: 600;
+  color: var(--accent);
+}
+.sr-only,
+.clipboard-field,
+.skip:not(:focus) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.skip:focus {
+  position: fixed;
+  inset: 1rem auto auto 1rem;
+  z-index: 5;
+  background: var(--card);
+  padding: 0.7rem;
+}

@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>二次元生贺九宫格画廊 · Anime Birthday 9-Grid</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-badge">🎂</div>
+        <div>
+          <h1>生贺九宫格画廊</h1>
+          <p>Codex ChatGPT 订阅额度企划</p>
+        </div>
+      </div>
+
+      <div id="codexStatusBox" class="codex-status">正在检测 Codex 订阅状态...</div>
+
+      <button id="openTriggerBtn" class="btn-primary full-width">＋ 手动生成九宫格</button>
+
+      <div id="jobBanner" class="job-banner hidden"></div>
+
+      <div class="sidebar-header">
+        <span>历史生成记录</span>
+        <button id="refreshRunsBtn" class="btn-icon" title="刷新列表">↻</button>
+      </div>
+
+      <div id="runsList" class="runs-list">
+        <div class="empty-hint">加载中...</div>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <section id="liveProgressCard" class="progress-card hidden">
+        <div class="progress-head">
+          <div>
+            <span id="progressBadge" class="pill pill-pink">生成中</span>
+            <strong id="progressTitle" class="progress-title">正在准备任务...</strong>
+          </div>
+          <span id="progressPercent" class="progress-percent">0%</span>
+        </div>
+        <div class="progress-track">
+          <div id="progressFill" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <div class="progress-foot">
+          <span id="progressMsg" class="progress-msg">正在初始化...</span>
+          <div id="progressPanels" class="panel-dots"></div>
+        </div>
+      </section>
+
+      <div id="emptyState" class="empty-state">
+        <div class="empty-icon">✨</div>
+        <h2>还没有生贺九宫格作品</h2>
+        <p>点击左侧「手动生成九宫格」，或运行每日 Python CLI 脚本后刷新页面即可查看与下载。</p>
+      </div>
+
+      <div id="runDetail" class="run-detail hidden">
+        <header class="hero-card">
+          <div class="hero-left">
+            <div class="hero-badges">
+              <span id="detailBirthday" class="pill pill-pink">MM-DD 生日</span>
+              <span id="detailDate" class="pill">YYYY-MM-DD</span>
+              <span id="detailEngine" class="pill pill-soft">codex</span>
+            </div>
+            <h2 id="detailTitle">角色名称</h2>
+            <p id="detailSubtitle" class="hero-subtitle"></p>
+            <p id="detailTheme" class="hero-theme"></p>
+          </div>
+          <div class="hero-actions">
+            <a id="dlPosterBtn" class="btn-primary" href="#" download>⬇ 下载海报九宫格</a>
+            <a id="dlCleanBtn" class="btn-secondary" href="#" download>⬇ 下载纯净九宫格</a>
+            <a id="dlZipBtn" class="btn-accent" href="#" download>📦 打包下载全部 (ZIP)</a>
+          </div>
+        </header>
+
+        <nav class="tabs">
+          <button class="tab active" data-tab="panels">九宫格分镜（单图浏览）</button>
+          <button class="tab" data-tab="poster">海报版九宫格</button>
+          <button class="tab" data-tab="clean">纯净版九宫格</button>
+          <button class="tab" data-tab="profile">参考图与角色档案</button>
+        </nav>
+
+        <section id="tab-panels" class="tab-panel active">
+          <div id="panelsGrid" class="nine-grid"></div>
+        </section>
+
+        <section id="tab-poster" class="tab-panel">
+          <div class="single-preview-wrap">
+            <img id="posterPreviewImg" alt="海报版九宫格" />
+          </div>
+        </section>
+
+        <section id="tab-clean" class="tab-panel">
+          <div class="single-preview-wrap">
+            <img id="cleanPreviewImg" alt="纯净版九宫格" />
+          </div>
+        </section>
+
+        <section id="tab-profile" class="tab-panel">
+          <div class="profile-grid">
+            <div class="card">
+              <h3>角色资料</h3>
+              <dl id="profileMeta" class="meta-list"></dl>
+              <p id="profileDesc" class="profile-desc"></p>
+              <div id="profileLinks" class="profile-links"></div>
+            </div>
+            <div class="card">
+              <h3>本次使用的参考图</h3>
+              <div id="refsGrid" class="refs-grid"></div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Lightbox Modal -->
+  <div id="lightbox" class="modal hidden">
+    <div class="modal-backdrop" id="lightboxBackdrop"></div>
+    <div class="lightbox-dialog">
+      <button id="lightboxClose" class="modal-close">✕</button>
+      <div class="lightbox-body">
+        <div class="lightbox-img-wrap">
+          <img id="lightboxImg" alt="" />
+        </div>
+        <div class="lightbox-info">
+          <div id="lightboxTime" class="pill pill-pink"></div>
+          <h3 id="lightboxTitle"></h3>
+          <p id="lightboxCaption" class="lightbox-caption"></p>
+          <div class="prompt-box">
+            <label>GPT Image Prompt</label>
+            <pre id="lightboxPrompt"></pre>
+          </div>
+          <div class="lightbox-footer">
+            <a id="lightboxDownload" class="btn-primary" href="#" download>⬇ 下载单张高清原图</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Trigger Generation Modal -->
+  <div id="triggerModal" class="modal hidden">
+    <div class="modal-backdrop" id="triggerBackdrop"></div>
+    <div class="trigger-dialog">
+      <button id="triggerClose" class="modal-close">✕</button>
+      <h3>生成新的「生日的一天」九宫格</h3>
+      <form id="triggerForm">
+        <label>
+          <span>目标日期（默认 today，也可填 MM-DD 或 YYYY-MM-DD）</span>
+          <input type="text" name="date" value="today" placeholder="today 或 07-25" />
+        </label>
+        <label>
+          <span>手动指定角色名（留空则自动挑选今日人气最高寿星）</span>
+          <input type="text" name="character" placeholder="例如：Makise Kurisu / Rem" />
+        </label>
+        <div class="form-row">
+          <label>
+            <span>人气顺位 (Pick)</span>
+            <input type="number" name="pick" value="1" min="1" max="10" />
+          </label>
+          <label>
+            <span>性别筛选</span>
+            <select name="gender">
+              <option value="female" selected>女性角色 (female)</option>
+              <option value="any">不限 (any)</option>
+              <option value="male">男性角色 (male)</option>
+            </select>
+          </label>
+        </div>
+        <div class="form-row">
+          <label>
+            <span>核心引擎</span>
+            <select name="engine">
+              <option value="codex" selected>Codex 订阅模式（推荐）</option>
+              <option value="direct">Direct Python</option>
+            </select>
+          </label>
+          <label>
+            <span>并行生图并发数 (1-9)</span>
+            <input type="number" name="concurrency" value="3" min="1" max="9" />
+          </label>
+        </div>
+        <label class="checkbox-label" style="padding-top:4px;">
+          <input type="checkbox" name="mock" />
+          <span>离线 Mock 预览模式（不消耗订阅/API 额度）</span>
+        </label>
+        <div class="modal-actions">
+          <button type="button" id="cancelTriggerBtn" class="btn-secondary">取消</button>
+          <button type="submit" class="btn-primary">开始生成</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

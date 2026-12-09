@@ -369,8 +369,9 @@ def recover_deletions(db):
 @router.get("/requests")
 def requests_list(request: Request, status: str | None = None):
     with request.app.state.db.connection() as conn:
-        rows = conn.execute("""SELECT g.*,u.username AS requested_by_name,p.prompt,p.version,p.thumb_path
-            FROM generation_requests g JOIN users u ON u.id=g.requested_by LEFT JOIN panels p
+        rows = conn.execute("""SELECT g.*,u.username AS requested_by_name,coalesce(nullif(c.name_zh,''),c.name_full) AS character_name,
+            p.prompt,p.version,p.thumb_path FROM generation_requests g JOIN users u ON u.id=g.requested_by
+            JOIN characters c ON c.id=g.character_id LEFT JOIN panels p
             ON p.run_id=g.run_id AND p.panel_index=g.panel_index WHERE (? IS NULL OR g.status=?)
             ORDER BY g.created_at DESC,g.id DESC""", (status, status))
         items = []
@@ -379,7 +380,13 @@ def requests_list(request: Request, status: str | None = None):
             if item.pop("thumb_path"):
                 item["thumb_url"] = f"/api/media/runs/{quote(row['run_id'], safe='')}/thumb/{row['panel_index']}?v={row['version']}"
             items.append(item)
-    return {"requests": items}
+        pending_runs = conn.execute("""SELECT r.id,r.character_id,r.status,r.date_str,
+            coalesce(nullif(c.name_zh,''),c.name_full) AS character_name
+            FROM runs r JOIN characters c ON c.id=r.character_id
+            WHERE r.published=0 AND (r.status='awaiting_cover_confirm' OR
+                  (r.mode='manual' AND r.status='completed' AND r.publish_approved_at IS NULL))
+            ORDER BY r.created_at,r.id""").fetchall()
+    return {"requests": items, "pending_runs": [dict(r) for r in pending_runs]}
 
 
 @router.post("/requests/{request_id}/approve", status_code=202)

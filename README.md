@@ -74,11 +74,16 @@ uv run anime-bday --mock --run-id RUN_ID --confirm-cover
 uv run anime-bday-web --host 127.0.0.1 --port 8787
 ```
 
-M3 服务直接读取 SQLite，由 `/api/home` 提供作品列表；四页面前端属于 M4。本地端到端预览使用 `uv run anime-bday-web --mock`，与 `anime-bday --mock` 共用隔离的 `data/_mock/`。正式数据保存在 `data/anime_bday.db` 和 `data/runs/`。接口见 [API 契约](docs/03_api_and_frontend_contract.md)。
+打开 `http://127.0.0.1:8787/` 进入生贺画册。主页与生日历可进入角色详情；使用管理员账号登录后可进入管理后台。单机预览使用 `uv run anime-bday-web --mock`，与 `anime-bday --mock` 共用隔离的 `data/_mock/`。正式数据保存在 `data/anime_bday.db` 和 `data/runs/`。接口见 [API 契约](docs/03_api_and_frontend_contract.md)。
+
+在 WSL 中运行时，建议将 `pipeline.data_dir` 设为 Linux 文件系统中的目录，并在同一 WSL 环境查询运行中的 SQLite 数据库。需要在 Windows 查看记录时，先导出在线备份，再打开快照。
 
 Web 服务内置生成队列、定时发布和通知心跳。已有独立 scheduler、daily.timer 或 cron 的部署应先停用旧触发器。配置 `notify.site_url` 为收件人可访问的站点地址，SMTP 和 Webhook 凭证放入本地 `.env`。
 
 ### 5. 启用 systemd 常驻 Web 画廊 + 每日定时生成
+
+1 核 2 GB VPS 上先用 `swapon --show --bytes` 检查总 Swap，配置至少 2 GiB。交换空间须在宿主机启用并配置为重启后自动挂载；WSL 由 Windows 的 `.wslconfig` 管理。保持单 worker，`codex.max_concurrency` 初始设为 1。
+
 将 `deploy/systemd/*.service` 中的 `ubuntu` 和 `/opt/anime-birthday-pipeline` 替换为你云服务器的实际用户名和目录，然后：
 ```bash
 sudo cp deploy/systemd/anime-bday-web.service /etc/systemd/system/
@@ -86,6 +91,16 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now anime-bday-web.service
 ```
 配合 `deploy/Caddyfile.example`（或 Nginx）反向代理 `127.0.0.1:8787`，即可通过 HTTPS 域名访问和下载每日生贺九宫格。
+
+### 6. 在线备份 SQLite
+
+以服务用户运行 `bash deploy/backup_db.sh`，脚本通过 SQLite 在线备份接口生成一致快照，完成校验后打印备份路径。默认目录为 `data/backups/`，自定义数据目录时可传入源数据库和备份目录。可在服务用户的 crontab 中设置每日备份，例如：
+
+```cron
+15 2 * * * /bin/bash /opt/anime-birthday-pipeline/deploy/backup_db.sh
+```
+
+数据库快照仅包含索引与业务记录；恢复作品还需要备份对应的 `data/runs/` 与 `data/avatars/`。恢复前停服务，保留完整旧数据目录，将快照恢复到新目录中的 `anime_bday.db` 并配套恢复媒体，再启动服务。
 
 ---
 

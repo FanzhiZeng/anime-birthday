@@ -11,7 +11,7 @@ Type=simple
 User=ubuntu
 WorkingDirectory=/opt/anime-birthday-pipeline
 Environment=PATH=/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin:/home/ubuntu/.npm-global/bin
-ExecStart=/home/ubuntu/.local/bin/uv run anime-bday-web --host 127.0.0.1 --port 8787
+ExecStart=/home/ubuntu/.local/bin/uv run --locked anime-bday-web --host 127.0.0.1 --port 8787
 Restart=always
 RestartSec=5
 

@@ -1,0 +1,32 @@
+:root {
+  color-scheme: light dark;
+  --paper: #fbf8f1;
+  --card: #fffdf8;
+  --wash: #f2eade;
+  --ink: #32282c;
+  --quiet: #706367;
+  --rule: #d9cfc5;
+  --rose: #983e54;
+  --accent: #86314c;
+  --on-accent: white;
+  --petal: #f4dfe1;
+  --error: #9b313d;
+  --serif: 'Songti SC', 'Noto Serif CJK SC', 'STSong', 'SimSun', Georgia, serif;
+  --sans: 'Source Sans 3', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+  --mono: 'IBM Plex Mono', ui-monospace, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #201c20;
+    --card: #292329;
+    --wash: #342c32;
+    --ink: #f5edf0;
+    --quiet: #c6b5bd;
+    --rule: #52434b;
+    --accent: #efadbe;
+    --rose: #efa9bd;
+    --petal: #492e3b;
+    --on-accent: #361423;
+    --error: #ff9bab;
+  }
+}
