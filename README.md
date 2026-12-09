@@ -1,124 +1,206 @@
-# Anime Birthday 9-Grid Pipeline（二次元角色「生日的一天」九宫格自动生成管线）
+# Anime Birthday Gallery · 二次元生贺画册
 
-部署在云服务器上每天自动运行的二次元生贺图管线：获取当日人气最高寿星 → 抓取官图/Pixiv/Safebooru 参考图 → 由 **Codex CLI（绑定 ChatGPT Plus / Pro 订阅额度，无需 `OPENAI_API_KEY`）** 规划「该角色生日的一天」9 宫格分镜并通过内置 **`$imagegen`** 结合参考图 `-i` 生成 9 张生贺图 → 自动拼接 **3×3 九宫格（纯净版 + 海报版）** 并打包 ZIP → 通过轻量 Web 画廊随时浏览和下载。
+一套轻量级、可自托管的**二次元女性角色「生日的一天」生贺插画自动生成与画册系统**。
 
-项目采用 **`uv`** 管理 Python 虚拟环境与命令行入口（`anime-bday` / `anime-bday-web`）。
+系统每日从本地 366 天角色库挑选寿星，自动采集参考图，依托 **Codex CLI（ChatGPT Plus / Pro 订阅内置 `$imagegen`，无需 `OPENAI_API_KEY`）** 规划并绘制覆盖全天时刻的系列生贺插画与封面，自动合成纯净版 / 海报版合集并打包下载，同时提供带权限隔离的轻量 Web 画册、管理后台与邮件 / Webhook 生日推送。
 
----
-
-## 核心特性（云服务器 + ChatGPT 订阅额度专属优化）
-
-- **纯 ChatGPT 订阅额度生图（零 API 费用）**：默认 `codex.image_mode: "subscription"`，执行 `codex exec` 时会自动屏蔽子进程中的 `OPENAI_API_KEY`，强制走 `~/.codex/auth.json` 的 ChatGPT 订阅 OAuth 会话与内置 `$imagegen` 生图能力。
-- **逐格生成 + 断点续跑（`per_panel` + 默认 `--resume`）**：先规划 `storyboard.json`，再逐张生成 `panel_01.png` ~ `panel_09.png`（带可配置冷却间隔 `panel_cooldown_seconds` 避免触发 Plus 滚动限流）；万一中途遇限流，再次运行自动跳过已生成的图片，不浪费订阅额度。
-- **分镜落盘与归档**：M2 从每次尝试的独立暂存目录校验 PNG，成功后更新 `panels/panel_XX.png`。重绘前一版保存在该套作品的 `previous/` 下。
-- **Web 访问权限**：游客可预览当日公开缩略图；会员登录后可下载可见作品并提交生图申请；管理员审批、排期和管理用户。登录使用 HTTP-only 会话 Cookie。
-- **Linux 中文字体开箱即用**：一键脚本和 Dockerfile 自动安装 `fonts-noto-cjk`，海报版九宫格中文标题不乱码。
+项目采用 **`uv`** 管理 Python 虚拟环境与命令行入口（`anime-bday-web` / `anime-bday-sync` / `anime-bday-admin` / `anime-bday`）。
 
 ---
 
-## WSL / Linux 云服务器快速部署（Git + uv）
+## 核心特性
 
-### 1. 克隆仓库并一键初始化环境
+- **零 API 费用的两阶段生图管线**：默认使用 Codex ChatGPT 订阅模式（自动隔离 `OPENAI_API_KEY`），先规划分镜、社媒文案并生成封面作为视觉锚点，再以封面为首位参考图绘制系列分镜（支持逐格与批量生图、漏图自动单格补画），支持断点续跑与单格独立重绘（旧版自动归档至 `previous/`）。
+- **本地 366 天角色库与风格预设**：通过 `anime-bday-sync` 从 AniList 建立本地 SQLite 角色库，按需懒加载 Bangumi / 萌娘百科大陆中文名与 WebP 头像；内置 6 套画风预设，支持后台自定义当日角色排期。
+- **三角色权限隔离的轻量 Web 画册**：基于 FastAPI 与零构建原生 ES Modules SPA，关闭公开注册：
+  - **游客**：浏览当日公开作品的 WebP 缩略图与社媒文案（不开放历史日期、原图 PNG 与 ZIP 下载）；
+  - **会员**（管理员创建）：浏览全部历史作品、下载原图与合集 ZIP、一键复制社媒文案、提交整套生图或单图重绘申请、管理个人邮件订阅；
+  - **管理员**：审批申请、封面确认与发布前审批、单图重绘与单图可见性控制（公开 / 会员 / 隐藏，合集与 ZIP 自动解耦重建）、排期调序、定时与通知配置、用户与磁盘维护。
+- **提前生成、定时发布与推送通知**：Web 服务内置任务队列与定时心跳，支持提前生成草稿（默认隐藏）、目标日 00:00 自动或审后发布，以及到点通过 SMTP 邮件（含退订链接）与飞书 / 企微 / 钉钉 / Telegram Webhook 推送当日寿星。
+- **轻量易部署**：单文件 SQLite（WAL 模式）+ 单进程单 Worker Uvicorn + 流式自适应拼图与缩略图，零前端构建工具与外部数据库依赖，配套一键初始化与无停机 SQLite 在线备份脚本。
+
+---
+
+## 本地 / WSL 零额度体验（Mock 模式）
+
+无需登录 Codex 或消耗订阅额度，所有 Mock 数据完全隔离在 `data/_mock/` 下：
+
+```bash
+# 1. 克隆项目并同步锁定依赖（如需 Pixiv 官方 AppAPI 支持，可加 --extra pixiv）
+git clone git@github.com:FanzhiZeng/anime-birthday.git
+cd anime-birthday
+uv sync --locked
+
+# 2. 准备配置文件与初始管理员
+cp .env.example .env
+cp config.example.yaml config.yaml
+# 编辑 .env 设置 ADMIN_USER、ADMIN_PASS，本地 HTTP 保持 WEB_COOKIE_SECURE=false
+
+# 3. 同步 Mock 角色库并离线生成预览作品
+uv run anime-bday-sync --mock
+uv run anime-bday --mock
+
+# 可选：体验手动确认模式（生成封面后暂停，再确认继续）
+uv run anime-bday --mock --mode manual
+uv run anime-bday --mock --run-id <上一条命令输出的 run_id> --confirm-cover
+
+# 4. 启动 Mock Web 画册
+uv run anime-bday-web --mock --host 127.0.0.1 --port 8787
+```
+
+浏览器打开 `http://127.0.0.1:8787/` 即可体验画册与管理后台（健康检查端点：`/api/health`）。
+
+> **WSL 使用提示**：建议将 `config.yaml` 中的 `pipeline.data_dir` 设为 Linux 文件系统目录，并在同一 WSL 环境中访问运行中的 SQLite 数据库；如需在 Windows 侧查看数据，请先用在线备份脚本导出快照再打开。
+
+---
+
+## Linux 服务器正式部署（Git + uv + systemd）
+
+### 1. 初始化运行环境
 ```bash
 git clone git@github.com:FanzhiZeng/anime-birthday.git
 cd anime-birthday
 bash deploy/setup_linux.sh
 ```
-> 若本机/WSL 已有 `uv` 与 `codex`，只需执行 `uv sync` 即可完成环境准备。如需启用 Pixiv 官方 AppAPI 支持，可执行 `uv sync --extra pixiv`。
 
-### 2. 登录你的 ChatGPT 订阅账号（无需 API Key）
-- **方式 A：设备码登录（无头云服务器最推荐）**
+脚本会自动安装中文字体（`fonts-noto-cjk`）、`uv`、Node.js 22 与 Codex CLI，执行 `uv sync --locked`，并检查系统 Swap 容量。
+
+> **低内存主机提示**：建议通过 `swapon --show --bytes` 确认宿主机已启用至少 **2 GiB Swap**（并配置开机自动挂载；WSL 由 Windows 的 `.wslconfig` 管理），同时保持单 Worker 运行并将 `codex.max_concurrency` 保持为 `1`。
+
+### 2. 登录 ChatGPT 订阅账号（无需 API Key）
+- **方式 A：设备码登录（无头服务器推荐）**
   ```bash
   codex login --device-auth
   ```
-- **方式 B：从已登录机器同步凭证**
+- **方式 B：从本机同步凭证**
   ```bash
   scp ~/.codex/auth.json user@your-server:~/.codex/auth.json
   ```
-- 验证订阅登录状态：
+- 验证登录状态：
   ```bash
   uv run anime-bday --check-auth
   ```
 
-### 3. 配置初始管理员
+### 3. 配置 `.env` 与 `config.yaml`
 
-首次初始化数据库前在 `.env` 设置管理员账号。本地 HTTP 使用以下 Cookie 设置；部署 HTTPS 时将 `WEB_COOKIE_SECURE` 改为 `true`。
-```env
-ADMIN_USER=admin
-ADMIN_PASS=你的高强度密码
-WEB_COOKIE_SECURE=false
-# 可选：Pixiv 热门参考图凭证
-# PIXIV_REFRESH_TOKEN=
-```
+项目遵循「敏感凭证放 `.env`、常规参数放 `config.yaml`、排期策略可在后台在线修改」的原则：
 
-### 4. 测试运行与启动 Web 画廊
+- **`.env`**（首次初始化数据库前设置管理员账号；HTTPS 反代部署时务必开启安全 Cookie）：
+  ```env
+  ADMIN_USER=admin
+  ADMIN_PASS=你的高强度密码
+  WEB_COOKIE_SECURE=true
+
+  # 可选：Pixiv 参考图凭证
+  # PIXIV_REFRESH_TOKEN=
+
+  # 可选：SMTP 邮件与 Webhook 生日推送凭证（见 .env.example）
+  # SMTP_HOST=
+  # SMTP_PORT=465
+  # SMTP_USER=
+  # SMTP_PASS=
+  # SMTP_FROM=
+  # WEBHOOK_FEISHU_URL=
+  ```
+- **`config.yaml`**（由 `config.example.yaml` 复制生成）：
+  - 若启用通知推送，请填写 `notify.site_url` 为外部可访问的站点地址（用于邮件角色链接与退订链接）；
+  - 可按需调整 `codex.strategy`（`per_panel` 或 `batch_session`）、`pipeline.data_dir` 与默认排期参数。
+
+### 4. 首次同步角色库并创建账号
 ```bash
-# 运行自动化测试
-uv run python -m unittest discover -s tests -v
-
-# M2 首次使用时同步生日角色库、补全近期角色，再从 SQLite 查看今日排期
+# 从 AniList 同步 366 天角色库，并补全未来 30 天大陆中文名与本地头像
 uv run anime-bday-sync --limit 4000 --enrich-days 30
+
+# 查看今日候选寿星
 uv run anime-bday --list-today
 
-# 离线 Mock 生成一套九宫格预览（不消耗订阅额度）
-uv run anime-bday --mock
-
-# 手动任务先停在封面确认。用上一条命令输出的 run_id 继续
-uv run anime-bday --mock --mode manual
-uv run anime-bday --mock --run-id RUN_ID --confirm-cover
-
-# 真实消耗 ChatGPT 订阅额度生成今日寿星 9 宫格
-./deploy/run_daily.sh
-
-# 启动单 worker FastAPI 服务，健康检查位于 /api/health
-uv run anime-bday-web --host 127.0.0.1 --port 8787
+# 可选：命令行创建普通会员账号（也可在 Web 管理后台创建）
+uv run anime-bday-admin create-user friend1
 ```
 
-打开 `http://127.0.0.1:8787/` 进入生贺画册。主页与生日历可进入角色详情；使用管理员账号登录后可进入管理后台。单机预览使用 `uv run anime-bday-web --mock`，与 `anime-bday --mock` 共用隔离的 `data/_mock/`。正式数据保存在 `data/anime_bday.db` 和 `data/runs/`。接口见 [API 契约](docs/03_api_and_frontend_contract.md)。
+### 5. 启用 systemd 常驻服务与 HTTPS 反代
 
-在 WSL 中运行时，建议将 `pipeline.data_dir` 设为 Linux 文件系统中的目录，并在同一 WSL 环境查询运行中的 SQLite 数据库。需要在 Windows 查看记录时，先导出在线备份，再打开快照。
+Web 服务内置单例任务队列、定时发布与通知心跳，**只需启用 `anime-bday-web.service` 即可**（切勿同时启用旧版独立的 `anime-bday-daily.timer` 或外部生图 cron，以免重复触发任务）。
 
-Web 服务内置生成队列、定时发布和通知心跳。已有独立 scheduler、daily.timer 或 cron 的部署应先停用旧触发器。配置 `notify.site_url` 为收件人可访问的站点地址，SMTP 和 Webhook 凭证放入本地 `.env`。
+将 `deploy/systemd/anime-bday-web.service` 中的 `ubuntu` 和 `/opt/anime-birthday` 替换为实际用户名与项目目录后：
 
-### 5. 启用 systemd 常驻 Web 画廊 + 每日定时生成
-
-1 核 2 GB VPS 上先用 `swapon --show --bytes` 检查总 Swap，配置至少 2 GiB。交换空间须在宿主机启用并配置为重启后自动挂载；WSL 由 Windows 的 `.wslconfig` 管理。保持单 worker，`codex.max_concurrency` 初始设为 1。
-
-将 `deploy/systemd/*.service` 中的 `ubuntu` 和 `/opt/anime-birthday-pipeline` 替换为你云服务器的实际用户名和目录，然后：
 ```bash
 sudo cp deploy/systemd/anime-bday-web.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now anime-bday-web.service
 ```
-配合 `deploy/Caddyfile.example`（或 Nginx）反向代理 `127.0.0.1:8787`，即可通过 HTTPS 域名访问和下载每日生贺九宫格。
 
-### 6. 在线备份 SQLite
+配合 [deploy/Caddyfile.example](deploy/Caddyfile.example)（或 Nginx）反向代理本地 `127.0.0.1:8787` 并终结 HTTPS（反代需保留外部 `Host`，并传递 `X-Forwarded-For` 与 `X-Forwarded-Proto`）。
 
-以服务用户运行 `bash deploy/backup_db.sh`，脚本通过 SQLite 在线备份接口生成一致快照，完成校验后打印备份路径。默认目录为 `data/backups/`，自定义数据目录时可传入源数据库和备份目录。可在服务用户的 crontab 中设置每日备份，例如：
+### 6. 定时在线备份 SQLite
 
-```cron
-15 2 * * * /bin/bash /opt/anime-birthday-pipeline/deploy/backup_db.sh
+以服务用户运行 `bash deploy/backup_db.sh`，脚本通过 SQLite 在线备份接口生成一致性快照，经 `PRAGMA quick_check` 校验通过后输出备份路径，并自动清理过期快照（默认保留最近 14 份，可通过正整数 `BACKUP_KEEP` 调整，如 `BACKUP_KEEP=30`）：
+
+```bash
+bash deploy/backup_db.sh
 ```
 
-每个源库使用独立备份目录。脚本默认保留最近 14 份快照，新快照通过校验后才清理旧快照。例如，`BACKUP_KEEP=30 bash deploy/backup_db.sh` 保留 30 份。`BACKUP_KEEP` 须为正整数。
+建议在服务用户的 crontab 中配置每日备份（默认目录为 `data/backups/`，自定义目录可传入源库路径与备份目录）：
 
-数据库快照仅包含索引与业务记录；恢复作品还需要备份对应的 `data/runs/` 与 `data/avatars/`。恢复前停服务，保留完整旧数据目录，将快照恢复到新目录中的 `anime_bday.db` 并配套恢复媒体，再启动服务。
+```cron
+15 2 * * * /bin/bash /opt/anime-birthday/deploy/backup_db.sh
+```
+
+> 数据库快照仅包含索引与业务记录；完整恢复作品需同时备份 `data/runs/` 与 `data/avatars/`。恢复前请先停止服务，保留旧目录后恢复快照与媒体文件，再重启服务。
 
 ---
 
 ## Docker 部署（可选）
+
+使用前请先在宿主机准备好 `.env`、`config.yaml` 以及已完成登录的 `~/.codex/auth.json`：
+
 ```bash
+cp .env.example .env
+cp config.example.yaml config.yaml
+# 编辑 .env 与 config.yaml 后启动容器（默认仅映射宿主机 127.0.0.1:8787）
 docker compose up -d --build
+
+# 首次启动后同步角色库
+docker compose exec anime-bday-web uv run --locked anime-bday-sync --limit 4000 --enrich-days 30
+```
+
+> 若通过宿主机 Caddy / Nginx 反向代理容器端口，请注意容器内看到的代理来源地址可能不是 `127.0.0.1`；生产 HTTPS 部署请确保 `.env` 中 `WEB_COOKIE_SECURE=true`。
+
+---
+
+## 常用 CLI 速查
+
+```bash
+# Web 画册服务（单 Worker，内置队列与定时心跳）
+uv run anime-bday-web --host 127.0.0.1 --port 8787
+uv run anime-bday-web --mock --host 127.0.0.1 --port 8787
+
+# 角色库增量同步与中文名/头像补全
+uv run anime-bday-sync --limit 4000 --enrich-days 30
+uv run anime-bday-sync --mock
+
+# 账号管理（交互式设置密码）
+uv run anime-bday-admin create-user alice
+uv run anime-bday-admin create-user admin2 --role admin
+
+# 手动触发 / 调试生图管线
+uv run anime-bday --check-auth                      # 检查 Codex 订阅登录状态
+uv run anime-bday --list-today                      # 查看今日候选寿星列表
+uv run anime-bday --date 07-25 --pick 2             # 指定日期与顺位生成
+uv run anime-bday --character "Frieren" --style watercolor_pastel
+uv run anime-bday --mode manual                     # 封面确认模式
+uv run anime-bday --run-id <RUN_ID> --confirm-cover # 确认封面并继续生成
+uv run anime-bday --no-resume                       # 新建一套作品而不续跑已有草稿
+
+# 运行全量自动化测试
+uv run python -m unittest discover -s tests -v
 ```
 
 ---
 
-## 常用 CLI 参数
-```bash
-uv run anime-bday --check-auth                 # 检查 Codex 订阅登录状态
-uv run anime-bday --list-today                 # 查看今日候选寿星列表
-uv run anime-bday --date 07-25 --pick 2        # 指定日期与人气顺位
-uv run anime-bday --character "Makise Kurisu"  # 手动指定角色生成
-uv run anime-bday                              # 默认开启断点续跑，补齐缺失分镜
-uv run anime-bday --no-resume                  # 强制忽略已有分镜全部重画
-```
+## 项目文档
+
+- [架构与需求说明](docs/01_architecture_and_requirements.md)
+- [数据库与存储规范](docs/02_database_and_storage_spec.md)
+- [REST API 与前端规范](docs/03_api_and_frontend_contract.md)
+- [里程碑与上线检查清单](docs/04_roadmap_and_collaboration.md)

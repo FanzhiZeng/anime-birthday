@@ -17,12 +17,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY pyproject.toml .python-version README.md ./
+COPY pyproject.toml uv.lock .python-version README.md ./
 COPY anime_bday ./anime_bday
-RUN uv sync --no-dev
+RUN uv sync --locked --no-dev
 
 COPY . .
-RUN chmod +x deploy/run_daily.sh
+RUN chmod +x deploy/run_daily.sh deploy/backup_db.sh
 
 EXPOSE 8787
-CMD ["uv", "run", "anime-bday-web", "--host", "0.0.0.0", "--port", "8787"]
+CMD ["uv", "run", "--locked", "anime-bday-web", "--host", "0.0.0.0", "--port", "8787"]
