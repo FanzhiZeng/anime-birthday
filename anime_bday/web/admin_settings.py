@@ -208,7 +208,9 @@ def sync(body: Sync, request: Request, user=Depends(admin)):
 def system(request: Request):
     db = request.app.state.db
     with db.connection() as conn:
-        counts = conn.execute("SELECT count(*),count(DISTINCT birthday_mmdd) FROM characters").fetchone()
+        gender = db.cfg.pipeline.preferred_gender.lower()
+        counts = conn.execute("SELECT count(*),count(DISTINCT birthday_mmdd) FROM characters "
+                              "WHERE ?='any' OR lower(gender)=?", (gender, gender)).fetchone()
     data_size = previous_size = 0
     for directory, _, names in os.walk(db.cfg.data_path):
         for name in names:

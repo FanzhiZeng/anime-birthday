@@ -1,5 +1,6 @@
 """FastAPI application factory for the SQLite-backed gallery."""
 import logging
+import re
 import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -30,15 +31,23 @@ HEADERS = {
 }
 
 
-def error(status, code, message):
-    return JSONResponse({"error": {"code": code, "message": message, "detail": None}}, status_code=status)
+def error(status, code, message, detail=None):
+    return JSONResponse({"error": {"code": code, "message": message, "detail": detail}}, status_code=status)
 
 
-def same_origin(value, scope, headers):
+def http_error_response(exc):
+    return error(exc.status_code, "TOO_LARGE" if exc.status_code == 413 else "HTTP_ERROR", str(exc.detail))
+
+
+def same_origin(value, scheme, host):
     try:
         origin = urlsplit(value)
-        return (origin.scheme == scope["scheme"] and origin.netloc.lower() == headers.get("host", "").lower()
-                and bool(origin.hostname) and origin.username is None)
+        expected = urlsplit(f"{scheme}://{host}")
+        default_port = 443 if scheme == "https" else 80
+        return (origin.scheme == scheme and origin.username is None and bool(origin.hostname)
+                and origin.hostname == expected.hostname and expected.username is None
+                and (origin.port if origin.port is not None else default_port)
+                == (expected.port if expected.port is not None else default_port))
     except ValueError:
         return False
 
@@ -62,17 +71,22 @@ class RequestPolicy:
                 result.add_vary_header("Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site")
                 if scope["path"].startswith("/api/"):
                     result["Cache-Control"] = "private, no-store"
+            if scope["method"] == "HEAD" and message["type"] == "http.response.body":
+                message = {**message, "body": b""}
             await send(message)
 
         if scope["method"] not in ("GET", "HEAD", "OPTIONS"):
             site = headers.get("sec-fetch-site")
             origin = headers.get("origin") or headers.get("referer", "")
+            scheme = "https" if scope["app"].state.db.cfg.web.cookie_secure else scope["scheme"]
             if ((site is not None and site not in ("same-origin", "none")) or
-                    (site is None and "cookie" in headers and not same_origin(origin, scope, headers))):
+                    (site is None and "cookie" in headers and not same_origin(origin, scheme, headers.get("host", "")))):
                 return await error(403, "FORBIDDEN_ORIGIN", "请求来源未获授权。")(scope, receive, send_headers)
 
-        multipart = headers.get("content-type", "").startswith("multipart/form-data")
-        maximum = 10 * 1024**2 + 128 * 1024 if multipart else 128 * 1024
+        media_type = headers.get("content-type", "").partition(";")[0].strip().lower()
+        upload = (scope["method"] == "POST" and media_type == "multipart/form-data" and
+                  re.fullmatch(r"/api/admin/runs/[^/]+/redraw", scope["path"]))
+        maximum = 128 * 1024 + (10 * 1024**2 if upload else 0)
         size = 0
 
         async def bounded_receive():
@@ -90,6 +104,10 @@ class RequestPolicy:
             if int(length) > maximum:
                 return await error(413, "TOO_LARGE", "请求体过大。")(scope, receive, send_headers)
             await self.app(scope, bounded_receive, send_headers)
+        except HTTPException as exc:
+            if started:
+                raise
+            await http_error_response(exc)(scope, receive, send_headers)
         except Exception:
             if started:
                 raise
@@ -99,11 +117,14 @@ class RequestPolicy:
 
 def create_app(cfg: AppConfig | None = None, *, start_background: bool = False, clock_fn=None,
                notifier_fn=None, mock: bool = False) -> FastAPI:
-    db = Database(cfg or load_config())
-    scheduler = SchedulerService(db, notifier_fn=notifier_fn, clock_fn=clock_fn, mock=mock)
-
     @asynccontextmanager
     async def lifespan(application):
+        db = Database(cfg or load_config())
+        scheduler = SchedulerService(db, notifier_fn=notifier_fn, clock_fn=clock_fn, mock=mock)
+        application.state.db = db
+        application.state.scheduler = scheduler
+        application.state.rebuilder = scheduler.rebuilder
+        application.state.login_limit = routes_public.LoginLimit()
         try:
             db.initialize()
             routes_admin.recover_deletions(db)
@@ -119,15 +140,11 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = False, 
                 db.close()
 
     api = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None)
-    api.state.db = db
-    api.state.scheduler = scheduler
-    api.state.rebuilder = scheduler.rebuilder
-    api.state.login_limit = routes_public.LoginLimit()
     api.add_middleware(RequestPolicy)
 
     @api.exception_handler(ApiError)
     async def api_error(request: Request, exc):
-        return error(exc.status, exc.code, str(exc))
+        return error(exc.status, exc.code, str(exc), exc.detail)
 
     @api.exception_handler(RequestValidationError)
     async def invalid(request: Request, exc):
@@ -135,7 +152,7 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = False, 
 
     @api.exception_handler(HTTPException)
     async def http_error(request: Request, exc):
-        return error(exc.status_code, "HTTP_ERROR", str(exc.detail))
+        return http_error_response(exc)
 
     @api.exception_handler(sqlite3.IntegrityError)
     async def constraint(request: Request, exc):

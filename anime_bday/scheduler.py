@@ -289,7 +289,7 @@ class SchedulerService:
         return result
 
     @staticmethod
-    def _eligible(run, panels):
+    def is_publish_eligible(run, panels):
         return (run["status"] == "completed" and run["cover_confirmed"] and
                 (run["mode"] == "auto" or run["publish_approved_at"]) and len(panels) == 10 and
                 all(p["status"] in ("generated", "mock") for p in panels))
@@ -299,7 +299,7 @@ class SchedulerService:
             run, panels = snapshot(conn, run_id)
         if run["published"]:
             return {"published": True}
-        if not self._eligible(run, panels):
+        if not self.is_publish_eligible(run, panels):
             if skip_schedule:
                 raise ValueError("Run incomplete or awaiting approval")
             return {"published": False}
@@ -310,7 +310,7 @@ class SchedulerService:
         with self.db.connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             run, panels = snapshot(conn, run_id)
-            if (not self._eligible(run, panels) or run["artifacts_dirty"] or
+            if (not self.is_publish_eligible(run, panels) or run["artifacts_dirty"] or
                     compute_publication_revision(run, panels) != revision):
                 return {"published": False}
             conn.execute("UPDATE panels SET visibility=scheduled_visibility WHERE run_id=?", (run_id,))

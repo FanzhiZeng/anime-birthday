@@ -17,7 +17,8 @@
     }
   }
   ```
-- **标准状态码**：`200` 成功、`201` 创建成功、`202` 异步任务已入队、`400` 参数错误、`401` 未登录、`403` 权限不足/安全拦截、`404` 不存在、`409` 状态冲突（如重复申请/非等待确认状态）。
+- **标准状态码**：`200` 成功、`201` 创建成功、`202` 异步任务已入队、`400` 参数错误、`401` 未登录、`403` 权限不足/安全拦截、`404` 不存在、`409` 状态冲突、`413` 请求体过大、`429` 登录限流、`503` 衍生物暂未就绪。
+- **请求体上限**：普通 API 为 128 KiB。仅 `POST /api/admin/runs/{run_id}/redraw` 的 `multipart/form-data` 允许 10 MiB 文件和 128 KiB 表单开销。媒体类型忽略大小写；声明长度或分块读取累计超过上限时返回 `413 TOO_LARGE`。
 
 ---
 
@@ -26,6 +27,8 @@
 ### 2.1 Cookie Session 规范
 - 系统**不开放公开自助注册**；普通用户账号仅由管理员在后台（`POST /api/admin/users`）或 CLI 创建；SMTP/Webhook 凭证仅放 `.env`，不提供前端明文密钥编辑接口。
 - 密码采用 Python 标准库 `hashlib.scrypt` 加盐存储；Session Token 仅在服务端数据库存 SHA-256 摘要，浏览器 Cookie 存原始随机值。
+- `anime-bday-web` 信任来自本机回环 `127.0.0.1`、`::1` 的反向代理转发头。Caddy/Nginx 应保留外部 `Host`，并按实际连接设置 `X-Forwarded-For` 与 `X-Forwarded-Proto`。直接运行 Uvicorn 时应使用同一可信代理列表。
+- 登录按实际客户端 IP 统计最近 60 秒内的凭证失败次数。满 8 次后返回 `429 LOGIN_RATE_LIMIT`。成功登录不增加失败计数。全进程同时仅执行一次密码验证，验证槽忙时也返回 `429`，不计入失败次数。
 - Cookie 属性：
   - **生产 HTTPS（`WEB_COOKIE_SECURE=true`）**：Cookie 名为 **`__Host-session`**，属性 `HttpOnly; Secure; SameSite=Lax; Path=/`（不设 `Domain`）。
   - **WSL/本地 HTTP 开发（`WEB_COOKIE_SECURE=false`）**：Cookie 名为 **`bday_session`**，属性 `HttpOnly; SameSite=Lax; Path=/`。
@@ -48,7 +51,7 @@
 - 在鉴权中间件**之前**检查 `Sec-Fetch-Site` / `Sec-Fetch-Mode` / `Sec-Fetch-Dest`，并加响应头 `Vary: Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site`：
   - 对非 `GET`/`HEAD` 写请求，若携带 `Sec-Fetch-Site` 且值不为 `same-origin` 或 `none`，直接返回 `403`；
   - 对 `GET /api/unsubscribe` 放行 `cross-site` + `navigate`（邮件客户端点击链接）；
-  - 缺失 `Sec-Fetch-Site` 时（如 curl/脚本客户端）允许继续，但写请求若带 Cookie 需校验 `Origin`/`Referer` 与本机 Host 一致。
+  - 缺失 `Sec-Fetch-Site` 时（如 curl/脚本客户端）允许继续，但写请求若带 Cookie 需校验 `Origin`/`Referer` 与外部请求同源（协议、主机和有效端口一致）。`WEB_COOKIE_SECURE=true` 时以 HTTPS 为外部协议；其余情况使用服务器经可信代理处理后的请求协议。
 
 ### 2.3 媒体文件与下载严格鉴权（杜绝游客拿原图）
 首页、生日列表的套图摘要、角色详情及媒体接口共用 `docs/02` 第 3.3 节的发布判定。游客与会员只收到其可见范围内已发布的套图；通过显式 `run_id`、参考图或下载链接访问时同样校验。管理员可预览草稿。媒体响应使用 `Cache-Control: private, no-store`，每次请求按当前权限授权，`previous/` 与暂存文件不作为下载目标。
@@ -56,6 +59,8 @@
 > **防 SPA 静态图不刷新约定**：API 返回的所有媒体 URL 均附带版本查询参数——单图/封面附带 `?v=<panel.version>`（如 `/api/media/runs/{run_id}/thumb/3?v=2`），合集与 ZIP 附带 `?v=<artifact_hash>`，确保当前文件路径固定时前端 `<img>` 在重绘或重拼后能立即拉取最新图像。
 
 文件路由统一采用语义化路径，**绝不直接暴露 `data/runs/` 静态目录**：
+
+以下七条媒体路由均支持 `HEAD`，沿用 `GET` 的权限、状态码和响应头。成功时 `Content-Length` 为文件字节数，响应体为空。
 
 - `GET /api/media/avatars/{anilist_id}.webp`：公开本地角色头像。
 - `GET /api/media/runs/{run_id}/thumb/{panel_index}`（`0..9`）：按角色权限校验 `run.published` / `date_str` 与 `panel.visibility`，返回 `480px` WebP 缩略图。
@@ -82,7 +87,7 @@
 | `GET /api/auth/me` | 公开 | — | `{"authenticated": bool, "role": "guest|member|admin", "today": "YYYY-MM-DD", "user": {...}|null}` |
 | `GET /api/presets` | 公开 | — | `{"presets": [{"id", "name_zh", "summary_zh", "is_default"}]}` |
 | `GET /api/me/subscription` | Member+ | — | `{"email": "...", "nickname": "...", "is_active": bool}` |
-| `PUT /api/me/subscription` | Member+ | `{"email": "a@b.com", "nickname": "...", "is_active": true}` | `200` 更新/绑定用户订阅邮箱 |
+| `PUT /api/me/subscription` | Member+ | `{"email": "a@b.com", "nickname": "...", "is_active": true}` | `200` 更新/绑定当前用户邮箱。邮箱被其他订阅记录占用时返回 `409 EMAIL_IN_USE`，包括管理员手动添加且未绑定账号的邮箱 |
 | `GET /api/unsubscribe` | 公开 | `?token=<unsubscribe_token>` | 返回简洁 HTML 退订确认页，并将 `is_active = 0` |
 
 ### 3.2 公开与浏览接口
@@ -90,7 +95,7 @@
 | 方法与路径 | 权限 | 查询参数 | 权限过滤与响应摘要 |
 | :--- | :---: | :--- | :--- |
 | `GET /api/home` | 公开 | `?limit=24&offset=0` | `{"today", "featured": [RunCard...], "gallery": [RunCard...]}`；游客严格只返 `date_str == today AND published == 1` 且至少 1 张 `public` 图的记录；`RunCard` 内所有图链接均为 WebP 缩略图，游客不返回 `download_urls` |
-| `GET /api/birthdays` | 公开 | `?date=MM-DD`（省略为今日） | 游客若传非今日 `MM-DD` 返回 `403`（或强制忽略并提示锁定今日，契约规定返回 `403 FORBIDDEN_GUEST_DATE`）；返回按有效排序排列的角色列表，每项含 `latest_run_status`（`none|queued|awaiting_cover_confirm|generating|completed|partial`） |
+| `GET /api/birthdays` | 公开 | `?date=MM-DD`（省略为今日） | 游客若传非今日 `MM-DD` 返回 `403`（或强制忽略并提示锁定今日，契约规定返回 `403 FORBIDDEN_GUEST_DATE`）；返回按有效排序排列的角色列表，每项含 `latest_run_status`（`none`、`queued`、`awaiting_cover_confirm`、`generating`、`completed` 或 `partial`；管理员还可看到 `failed` 和 `interrupted`；游客与会员仅统计各自可见的已发布套图） |
 | `GET /api/characters/{character_id}` | 公开 | `?run_id=<可选指定历史套图>` | 管理员额外获得 `revision`、发布审批记录与排期； 游客访问非今日生日角色返回 `403`；若该角色 `zh_enriched=0` 可触发后台/轻超时懒加载补全大陆中文名；返回 `character` 档案、`runs` 历史摘要列表、`active_run`（按角色过滤后的可见 `panels`、自适应合集 URL、文案；游客不返回原图/ZIP 下载链接与参考图） |
 
 ### 3.3 普通用户申请与任务进度
@@ -114,10 +119,10 @@
 | | `PATCH /api/admin/runs/{run_id}` | 修改 `include_cover_in_grid`、`social_copy_zh`、`theme_summary_zh`。单独修改 `social_copy_zh` 后更新页面文案，沿用已有图片、合集与 ZIP；变更拼图开关时触发独立重建 |
 | | `POST /api/admin/runs/{run_id}/rebuild-artifacts` | 手动触发或重试该套图的独立衍生物（缩略图/合集/ZIP）重建（不进入 Codex 生图队列），返回最新产物状态 |
 | | `POST /api/admin/runs/{run_id}/approve-publication` | 审批当前已完成的手动成品（管理员可在审批前先重绘或隐藏任意格）。请求携带管理员预览时取得的 `revision`（计算公式见 `docs/02` §3.2）；版本变更、模式或状态不符返回 `409`。成功返回 `200` 和 `published`、`publish_approved_at`、`publish_at`；已到期则发布，未来日期按排期等待 |
-| | `POST /api/admin/runs/{run_id}/publish-now` | 对具备发布资格的套图跳过排期；部分成功、未完成或手动成品未审时返回 `409`，重复发布同一成品返回 `200` |
+| | `POST /api/admin/runs/{run_id}/publish-now` | 对具备发布资格的套图跳过排期；部分成功、未完成或手动成品未审时返回 `409`，并发变更导致本次未能发布时返回 `409 STATE_CONFLICT`；发布成功或重复发布同一已发布成品均返回 `200` 和 `published=true` |
 | | `DELETE /api/admin/runs/{run_id}` | 删除指定套图及磁盘目录（运行中任务或切换写锁期间禁止删除返回 `409 RUN_BUSY`） |
 | **单格重绘** | `POST /api/admin/runs/{run_id}/redraw` | `multipart/form-data`：`panel_index` (`0..9`), `prompt`, `style_preset`(可选，仅封面), `ref_paths_json`(勾选列表), `upload_ref`(可选新上传参考图文件, 限 10MB, PNG/JPEG/WebP), `request_id`(可选，关联采纳的会员申请) → `202` 入队。**若套图已发布，入队即自动将该格设为 `hidden` 并触发独立衍生物重建，重绘完成后保持 `hidden` 等待管理员审阅后手动恢复可见**；封面重绘只更新索引 0，已有九格继续有效，管理员可另行指定某格重绘。同格已在重绘时返回 `409 RUN_BUSY` |
-| **单图可见性** | `PATCH /api/admin/runs/{run_id}/panels/{panel_index}/visibility` | `{"visibility": "public|members|hidden", "scheduled_visibility": "public|members|hidden"}` → **同步落库 + 独立 `ArtifactRebuilder` 重建**（默认等待轻量重建完成返回 `200` 及最新产物与 `artifacts_dirty`；不阻塞于 Codex 生图队列）。草稿更新 `scheduled_visibility`；已发布图收紧权限时在事务内立即停用受影响单图及旧派生指针并置 `artifacts_dirty=1`（重建期间或失败后，原本有权但暂缺有效产物的请求返回 `404`，越权请求返回 `403`），全部替代文件校验通过且输入签名未变时一次原子切换 |
+| **单图可见性** | `PATCH /api/admin/runs/{run_id}/panels/{panel_index}/visibility` | `{"visibility": "public|members|hidden", "scheduled_visibility": "public|members|hidden"}` → **同步落库 + 独立 `ArtifactRebuilder` 重建**（默认等待轻量重建完成返回 `200` 及最新产物与 `artifacts_dirty`；不阻塞于 Codex 生图队列）。草稿更新 `scheduled_visibility`；已发布图收紧权限时在事务内立即停用受影响单图及旧派生指针并置 `artifacts_dirty=1`（重建期间或失败后，原本有权但暂缺有效产物的请求返回 `404`，越权请求返回 `403`），全部替代文件校验通过且输入签名未变时一次原子切换。可见性提交后若重建失败或重试后产物仍过期，返回 `503 ARTIFACT_REBUILD_FAILED`。`error.detail` 包含 `visibility_saved: true`、`artifacts_dirty: 1` 与 `retry_url`；客户端向该 URL 发 `POST` 重试重建 |
 | **审批队列** | `GET /api/admin/requests` | `?status=pending` 返回所有待审批/历史申请（附带原图缩略图、原 Prompt、申请者信息） |
 | | `POST /api/admin/requests/{id}/approve` | 对 `generate_character` 直接创建 manual/auto run 入队；对 `redraw_panel` 可传修订后 `prompt` 或在前端带入重绘弹窗提交 `redraw` 接口 |
 | | `POST /api/admin/requests/{id}/reject` | `{"review_note": "..."}` 驳回申请 |
@@ -127,7 +132,7 @@
 | | `POST /api/admin/test-notify` | `{"channel": "webhook|email|all", "to_email": "..."}` 测试 Webhook 与 SMTP 连通性 |
 | **用户与订阅** | `GET /api/admin/users` / `POST` / `PATCH /api/admin/users/{id}` | 新增朋友账号、启用/禁用、重置密码 |
 | | `GET /api/admin/subscribers` / `POST` / `DELETE /api/admin/subscribers/{id}` | 查看、手动添加或移除邮件订阅人 |
-| **系统与维护** | `GET /api/admin/system` | 返回 Codex 登录状态、SQLite 角色覆盖统计（366 天覆盖率）、磁盘空间占用与可清理旧版重绘图大小 |
+| **系统与维护** | `GET /api/admin/system` | 返回 Codex 登录状态、SQLite 角色数 `characters` 和生日覆盖天数 `covered_days`（按当前 `pipeline.preferred_gender` 筛选，`any` 计入全部性别；全年基数 `total_days=366`）、磁盘空间占用与可清理旧版重绘图大小 |
 | | `POST /api/admin/sync-characters` | `{"limit": 4000, "enrich_days": 30, "mock": false}` → `202` 入队后台增量同步 |
 | | `POST /api/admin/storage/cleanup` | 清理历史重绘旧版本图片释放 1c2g 磁盘 |
 

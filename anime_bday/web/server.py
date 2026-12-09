@@ -347,7 +347,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.mock:
         cfg.pipeline.data_dir = str(cfg.data_path / "_mock")
     uvicorn.run(create_app(cfg, start_background=True, mock=args.mock), host=args.host or cfg.web.host,
-                port=cfg.web.port if args.port is None else args.port, workers=1)
+                port=cfg.web.port if args.port is None else args.port, workers=1,
+                proxy_headers=True, forwarded_allow_ips="127.0.0.1,::1")
     return 0
 
 

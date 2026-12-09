@@ -1,6 +1,5 @@
 from collections import OrderedDict, deque
-from contextlib import contextmanager
-from threading import BoundedSemaphore, Lock
+from threading import BoundedSemaphore
 from time import monotonic
 from urllib.parse import quote
 
@@ -28,24 +27,26 @@ class Credentials(Input):
 class LoginLimit:
     def __init__(self):
         self.slot = BoundedSemaphore(1)
-        self.lock = Lock()
-        self.attempts = OrderedDict()
+        self.failures = OrderedDict()
 
-    @contextmanager
-    def check(self, peer):
-        with self.lock:
+    def authenticate(self, peer, conn, username, password, clock, days):
+        if not self.slot.acquire(blocking=False):
+            raise ApiError(429, "LOGIN_RATE_LIMIT", "请稍后再尝试登录。")
+        try:
             stamp = monotonic()
-            attempts = self.attempts.setdefault(peer, deque())
+            attempts = self.failures.get(peer)
             while attempts and attempts[0] <= stamp - 60:
                 attempts.popleft()
-            if len(attempts) >= 8 or not self.slot.acquire(blocking=False):
+            if attempts and len(attempts) >= 8:
                 raise ApiError(429, "LOGIN_RATE_LIMIT", "请稍后再尝试登录。")
-            attempts.append(stamp)
-            self.attempts.move_to_end(peer)
-            if len(self.attempts) > 1024:
-                self.attempts.popitem(last=False)
-        try:
-            yield
+            token = login(conn, username, password, clock, days)
+            if token is None:
+                self.failures.setdefault(peer, deque()).append(monotonic())
+                self.failures.move_to_end(peer)
+                if len(self.failures) > 1024:
+                    self.failures.popitem(last=False)
+                raise ApiError(401, "INVALID_CREDENTIALS", "账号或密码错误。")
+            return token
         finally:
             self.slot.release()
 
@@ -59,11 +60,10 @@ def health(request: Request):
 @router.post("/auth/login")
 def sign_in(data: Credentials, request: Request, response: Response):
     state = request.app.state
-    with state.login_limit.check(request.client.host if request.client else "local"), state.db.connection() as conn:
+    peer = request.client.host if request.client else "local"
+    with state.db.connection() as conn:
         clock = state.scheduler.clock()
-        token = login(conn, data.username, data.password, clock, state.db.cfg.web.session_days)
-        if not token:
-            raise ApiError(401, "INVALID_CREDENTIALS", "账号或密码错误。")
+        token = state.login_limit.authenticate(peer, conn, data.username, data.password, clock, state.db.cfg.web.session_days)
         user = dict(session_user(conn, token, clock, touch=False))
         previous = request.cookies.get(state.db.cfg.web.cookie_name)
         if previous:
@@ -167,7 +167,7 @@ def birthdays(request: Request, date: str | None = None, user=Depends(actor)):
         for row in db.birthdays(day):
             runs = select_runs(conn, user["role"], today, db.cfg.pipeline.preferred_gender, char_id=row["id"], limit=1)
             status = runs[0]["status"] if runs else "none"
-            badge = {"planning": "queued", "composing": "generating", "interrupted": "none", "failed": "none"}
+            badge = {"planning": "queued", "composing": "generating"}
             result.append(dict(_character_card(row), latest_run_status=badge.get(status, status)))
     return {"date": day, "characters": result}
 

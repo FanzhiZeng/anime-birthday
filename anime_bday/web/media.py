@@ -26,6 +26,9 @@ class OpenFileResponse(Response):
     async def __call__(self, scope, receive, send):
         try:
             await send({"type": "http.response.start", "status": 200, "headers": self.raw_headers})
+            if scope["method"] == "HEAD":
+                await send({"type": "http.response.body", "body": b""})
+                return
             while chunk := await run_in_threadpool(self.file.read, 64 * 1024):
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
             await send({"type": "http.response.body", "body": b""})
@@ -53,6 +56,7 @@ def reference_names(run, panels):
     return sorted(Path(p).name for p in refs if isinstance(p, str) and Path(p).parent == Path("references"))
 
 
+@router.head("/avatars/{anilist_id}.webp")
 @router.get("/avatars/{anilist_id}.webp")
 def avatar(anilist_id: int, request: Request):
     db = request.app.state.db
@@ -132,31 +136,37 @@ def serve(request, user, rid, kind, selection="", download=False, scope=None):
         raise
 
 
+@router.head("/runs/{run_id}/thumb/{panel_index}")
 @router.get("/runs/{run_id}/thumb/{panel_index}")
 def thumb(run_id: str, panel_index: int, request: Request, user=Depends(actor)):
     return serve(request, user, run_id, "thumb", panel_index)
 
 
+@router.head("/runs/{run_id}/original/{panel_index}")
 @router.get("/runs/{run_id}/original/{panel_index}")
 def original(run_id: str, panel_index: int, request: Request, download: bool = False, user=Depends(actor)):
     return serve(request, user, run_id, "original", panel_index, download)
 
 
+@router.head("/runs/{run_id}/grid-thumb/{variant}")
 @router.get("/runs/{run_id}/grid-thumb/{variant}")
 def grid_thumb(run_id: str, variant: str, request: Request, scope: str | None = None, user=Depends(actor)):
     return serve(request, user, run_id, "grid-thumb", variant, scope=scope)
 
 
+@router.head("/runs/{run_id}/grid/{variant}")
 @router.get("/runs/{run_id}/grid/{variant}")
 def grid(run_id: str, variant: str, request: Request, download: bool = False, scope: str | None = None, user=Depends(actor)):
     return serve(request, user, run_id, "grid", variant, download, scope)
 
 
+@router.head("/runs/{run_id}/bundle")
 @router.get("/runs/{run_id}/bundle")
 def bundle(run_id: str, request: Request, scope: str | None = None, user=Depends(actor)):
     return serve(request, user, run_id, "bundle", scope=scope)
 
 
+@router.head("/runs/{run_id}/ref/{filename}")
 @router.get("/runs/{run_id}/ref/{filename}")
 def reference(run_id: str, filename: str, request: Request, user=Depends(actor)):
     return serve(request, user, run_id, "ref", filename)

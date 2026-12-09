@@ -7,6 +7,7 @@ from contextlib import ExitStack
 from datetime import date
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, File, Form, Request, UploadFile
@@ -14,7 +15,7 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import Field
 
 from anime_bday.db import compute_publication_revision, dump_checkpoints, load_checkpoints
-from anime_bday.grid_composer import cleanup_previous_versions, set_panel_visibility
+from anime_bday.grid_composer import VisibilityRebuildError, cleanup_previous_versions, set_panel_visibility
 from anime_bday.run_store import child, create_run, run_directory, run_lock, snapshot
 from anime_bday.web.admin_settings import router as settings_router
 from anime_bday.web.deps import ApiError, Input, admin, bad, character, conflict, get_run, media_root, missing, mmdd, now, preset
@@ -183,7 +184,7 @@ def approve_publication(run_id: str, body: ApprovePublication, request: Request,
         if active_job(conn, run_id):
             raise busy()
         if (run["mode"] != "manual" or run["published"] or
-                not state.scheduler._eligible(dict(run, publish_approved_at=clock.isoformat()), panels) or
+                not state.scheduler.is_publish_eligible(dict(run, publish_approved_at=clock.isoformat()), panels) or
                 compute_publication_revision(run, panels) != body.revision):
             raise conflict("成品状态或版本已变化，请刷新预览。")
         conn.execute("UPDATE runs SET publish_approved_at=?,publish_approved_by=?,updated_at=? WHERE id=?",
@@ -198,9 +199,12 @@ def publish_now(run_id: str, request: Request):
     with state.db.connection() as conn:
         get_run(conn, run_id)
     try:
-        return state.scheduler.try_publish_run(run_id, now=now(request), skip_schedule=True)
+        result = state.scheduler.try_publish_run(run_id, now=now(request), skip_schedule=True)
     except ValueError as exc:
         raise conflict(str(exc)) from exc
+    if not result["published"]:
+        raise conflict("产物未就绪或成品状态已变化，请刷新后重试。")
+    return result
 
 
 @router.patch("/runs/{run_id}/panels/{panel_index}/visibility")
@@ -213,7 +217,13 @@ def visibility(run_id: str, panel_index: int, body: Visibility, request: Request
     value = body.visibility if run["published"] else (body.scheduled_visibility or body.visibility)
     if not value:
         raise bad("请指定目标可见范围。")
-    return set_panel_visibility(db, run_id, panel_index, value)
+    try:
+        return set_panel_visibility(db, run_id, panel_index, value, rebuilder=request.app.state.rebuilder)
+    except VisibilityRebuildError as exc:
+        logging.getLogger(__name__).exception("Visibility saved; rebuild pending for %s", run_id)
+        raise ApiError(503, "ARTIFACT_REBUILD_FAILED", "可见性已保存，合集和下载包待重建。",
+                       {"visibility_saved": True, "artifacts_dirty": 1,
+                        "retry_url": f"/api/admin/runs/{quote(run_id, safe='')}/rebuild-artifacts"}) from exc
 
 
 def uploaded_png(upload, root):
@@ -367,7 +377,7 @@ def requests_list(request: Request, status: str | None = None):
         for row in rows:
             item = dict(row)
             if item.pop("thumb_path"):
-                item["thumb_url"] = f"/api/media/runs/{row['run_id']}/thumb/{row['panel_index']}?v={row['version']}"
+                item["thumb_url"] = f"/api/media/runs/{quote(row['run_id'], safe='')}/thumb/{row['panel_index']}?v={row['version']}"
             items.append(item)
     return {"requests": items}
 

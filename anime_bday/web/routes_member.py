@@ -4,7 +4,7 @@ import secrets
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import Field
 
-from anime_bday.web.deps import (Input, character, conflict, email_address, forbidden, get_run,
+from anime_bday.web.deps import (ApiError, Input, character, conflict, email_address, forbidden, get_run,
                                  member, now, preset, visible_panels)
 
 router = APIRouter(prefix="/api", dependencies=[Depends(member)])
@@ -40,6 +40,10 @@ def update_subscription(body: Subscription, request: Request, user=Depends(membe
     email = email_address(body.email)
     stamp = now(request).isoformat()
     with request.app.state.db.connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM email_subscribers WHERE email=? AND user_id IS NOT ?",
+                        (email, user["id"])).fetchone():
+            raise ApiError(409, "EMAIL_IN_USE", "该邮箱已被订阅，请更换邮箱或联系管理员。")
         conn.execute("""INSERT INTO email_subscribers(email,user_id,nickname,is_active,unsubscribe_token,created_at,updated_at)
                      VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET
                      email=excluded.email,nickname=excluded.nickname,is_active=excluded.is_active,
