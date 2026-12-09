@@ -1,6 +1,6 @@
 # Anime Birthday Gallery · 二次元生贺画册
 
-一套轻量级、可自托管的**二次元女性角色「生日的一天」生贺插画自动生成与画册系统**。
+一套轻量级、可自托管的**二次元女性角色生贺插画自动生成与画册系统**。
 
 系统每日从本地 366 天角色库挑选寿星，自动采集参考图，依托 **Codex CLI（ChatGPT Plus / Pro 订阅内置 `$imagegen`，无需 `OPENAI_API_KEY`）** 规划并绘制覆盖全天时刻的系列生贺插画与封面，自动合成纯净版 / 海报版合集并打包下载，同时提供带权限隔离的轻量 Web 画册、管理后台与邮件 / Webhook 生日推送。
 
@@ -57,6 +57,7 @@ uv run anime-bday-web --mock --host 127.0.0.1 --port 8787
 ## Linux 服务器正式部署（Git + uv + systemd）
 
 ### 1. 初始化运行环境
+
 ```bash
 git clone git@github.com:FanzhiZeng/anime-birthday.git
 cd anime-birthday
@@ -68,6 +69,7 @@ bash deploy/setup_linux.sh
 > **低内存主机提示**：建议通过 `swapon --show --bytes` 确认宿主机已启用至少 **2 GiB Swap**（并配置开机自动挂载；WSL 由 Windows 的 `.wslconfig` 管理），同时保持单 Worker 运行并将 `codex.max_concurrency` 保持为 `1`。
 
 ### 2. 登录 ChatGPT 订阅账号（无需 API Key）
+
 - **方式 A：设备码登录（无头服务器推荐）**
   ```bash
   codex login --device-auth
@@ -107,6 +109,7 @@ bash deploy/setup_linux.sh
   - 可按需调整 `codex.strategy`（`per_panel` 或 `batch_session`）、`pipeline.data_dir` 与默认排期参数。
 
 ### 4. 首次同步角色库并创建账号
+
 ```bash
 # 从 AniList 同步 366 天角色库，并补全未来 30 天大陆中文名与本地头像
 uv run anime-bday-sync --limit 4000 --enrich-days 30
