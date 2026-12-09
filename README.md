@@ -100,6 +100,8 @@ sudo systemctl enable --now anime-bday-web.service
 15 2 * * * /bin/bash /opt/anime-birthday-pipeline/deploy/backup_db.sh
 ```
 
+每个源库使用独立备份目录。脚本默认保留最近 14 份快照，新快照通过校验后才清理旧快照。例如，`BACKUP_KEEP=30 bash deploy/backup_db.sh` 保留 30 份。`BACKUP_KEEP` 须为正整数。
+
 数据库快照仅包含索引与业务记录；恢复作品还需要备份对应的 `data/runs/` 与 `data/avatars/`。恢复前停服务，保留完整旧数据目录，将快照恢复到新目录中的 `anime_bday.db` 并配套恢复媒体，再启动服务。
 
 ---

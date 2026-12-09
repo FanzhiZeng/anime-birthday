@@ -179,8 +179,14 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = False, 
     api.mount("/static", GalleryStaticFiles(directory=STATIC), name="static")
 
     @api.get("/", include_in_schema=False)
-    def index():
-        return HTMLResponse((STATIC / "index.html").read_bytes(), headers={"Cache-Control": "no-cache"})
+    @api.head("/", include_in_schema=False)
+    def index(request: Request):
+        path = STATIC / "index.html"
+        headers = {"Cache-Control": "no-cache"}
+        if request.method == "HEAD":
+            headers["Content-Length"] = str(path.stat().st_size)
+            return HTMLResponse(headers=headers)
+        return HTMLResponse(path.read_bytes(), headers=headers)
 
     return api
 

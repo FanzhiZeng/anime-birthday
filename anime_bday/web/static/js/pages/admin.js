@@ -83,7 +83,7 @@ async function queuePage({ signal, query }) {
                 const d = await api(
                   '/characters/' + r.character_id + '?' + new URLSearchParams({ run_id: r.run_id }),
                 );
-                const p = d.active_run.panels.find((p) => p.panel_index === r.panel_index);
+                const p = d.active_run?.panels?.find((p) => p.panel_index === r.panel_index);
                 if (!p) throw new Error('找不到申请对应的分镜');
                 redrawModal(d.active_run, p, r);
               } else {

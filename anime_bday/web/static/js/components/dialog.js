@@ -30,8 +30,14 @@ export function dialog(title, content, { edit = false, wide = false } = {}) {
   };
   const close = button('关闭', dismiss, 'button small');
   box.append(el('header', 'dialog-head', label, close), content, guard);
-  box.addEventListener('input', () => {
+  const markDirty = () => {
     dirty = true;
+  };
+  box.addEventListener('input', markDirty);
+  box.addEventListener('change', markDirty);
+  box.addEventListener('dialog-clean', () => {
+    dirty = false;
+    guard.hidden = true;
   });
   box.addEventListener('cancel', (event) => {
     if (edit && dirty) {

@@ -35,13 +35,13 @@ export async function account() {
   form.append(save);
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (save.disabled) return;
     save.disabled = true;
+    const submitted = { email: email.value, nickname: nick.value, is_active: active.checked };
     try {
-      await put('/me/subscription', {
-        email: email.value,
-        nickname: nick.value,
-        is_active: active.checked,
-      });
+      await put('/me/subscription', submitted);
+      if (email.value === submitted.email && nick.value === submitted.nickname && active.checked === submitted.is_active)
+        box.dispatchEvent(new Event('dialog-clean'));
       notice('订阅已保存');
     } catch (err) {
       notice(err.message);
@@ -73,8 +73,8 @@ export async function account() {
         async () => {
           await post('/auth/logout');
           box.close();
-          location.hash = '/';
-          refresh();
+          if (!location.hash || location.hash === '#/') refresh();
+          else location.hash = '/';
         },
         'button danger',
       ),

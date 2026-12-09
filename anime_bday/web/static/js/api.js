@@ -16,11 +16,18 @@ export async function api(path, { method = 'GET', body, signal } = {}) {
     headers: body !== undefined && !form ? { 'Content-Type': 'application/json' } : {},
     body: body === undefined || form ? body : JSON.stringify(body),
   });
-  const data = await response.json();
+  let data;
+  try {
+    data = await response.json();
+  } catch (error) {
+    if (error.name === 'AbortError') throw error;
+    if (response.ok && response.status !== 204)
+      throw new ApiError(response.status, { message: '服务器返回的数据格式异常，请稍后重试。' });
+  }
   if (!response.ok) {
     if (response.status === 401 && path !== '/auth/login')
       window.dispatchEvent(new Event('session-expired'));
-    throw new ApiError(response.status, data.error);
+    throw new ApiError(response.status, data?.error);
   }
   return data;
 }

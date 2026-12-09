@@ -26,6 +26,7 @@ const access = [
   ['members', '会员可见'],
   ['hidden', '隐藏'],
 ];
+let lastCatchUp = '';
 function newRun(c) {
   const admin = store.role === 'admin';
   const style = select(optionsForStyles(store.presets), 'classic_cel');
@@ -132,7 +133,7 @@ function panelTile(run, p, index) {
     el('h3', '', name),
     el('p', 'muted', p.caption_zh),
   );
-  if (store.role !== 'guest' && p.thumb_url)
+  if (store.role === 'admin' || (store.role === 'member' && p.thumb_url))
     tile.append(
       button(
         store.role === 'admin' ? '重绘此图' : '申请重绘',
@@ -141,8 +142,9 @@ function panelTile(run, p, index) {
       ),
     );
   if (store.role === 'admin') {
-    const value = run.published ? p.visibility : p.scheduled_visibility;
-    const sel = select(access, value);
+    let saved = run.published ? p.visibility : p.scheduled_visibility;
+    let retryPath, retryButton;
+    const sel = select(access, saved);
     sel.addEventListener('change', async () => {
       sel.disabled = true;
       try {
@@ -150,19 +152,26 @@ function panelTile(run, p, index) {
           runPath(run.id) + '/panels/' + p.panel_index + '/visibility',
           run.published ? { visibility: sel.value } : { scheduled_visibility: sel.value },
         );
+        saved = sel.value;
         notice('可见范围已保存');
         refresh();
       } catch (e) {
         if (e.detail?.visibility_saved) {
+          saved = sel.value;
+          const url = e.detail.retry_url;
+          retryPath = typeof url === 'string' && url.startsWith('/api/')
+            ? url.slice(4)
+            : runPath(run.id) + '/rebuild-artifacts';
           notice('权限已生效，合集待重建');
-          tile.append(
-            button('重试重建合集', async () => {
-              await post(runPath(run.id) + '/rebuild-artifacts');
+          if (!retryButton) {
+            retryButton = button('重试重建合集', async () => {
+              await post(retryPath);
               refresh();
-            }),
-          );
+            });
+            tile.append(retryButton);
+          }
         } else {
-          sel.value = value;
+          sel.value = saved;
           notice(e.message);
         }
       } finally {
@@ -196,6 +205,7 @@ export async function character({ id, query, signal }) {
     ),
   );
   const page = el('div', 'page', link('← 生日历', '#/today', 'back'), bio);
+  let pendingRefresh = false;
   if (store.role !== 'guest')
     page.append(
       actions(
@@ -214,7 +224,12 @@ export async function character({ id, query, signal }) {
             related.length &&
             ['queued', 'planning', 'generating', 'composing'].includes(run?.status);
           const changed = prior && related.some((j) => prior.has(j.id) && prior.get(j.id) !== j.status);
-          if (!document.querySelector('dialog[open]') && (settled || changed)) refresh();
+          if (changed) pendingRefresh = true;
+          const catchUp = settled ? JSON.stringify([run.id, run.status, related[0].id, related[0].status]) : '';
+          if (!document.querySelector('dialog[open]') && (pendingRefresh || (catchUp && catchUp !== lastCatchUp))) {
+            lastCatchUp = catchUp;
+            refresh();
+          }
         },
       }),
     );
@@ -259,6 +274,9 @@ export async function character({ id, query, signal }) {
   ]) {
     const thumb = run.grid_thumb_urls[key];
     if (!thumb) continue;
+    const download = run.download_urls?.[key];
+    const preview = download ? new URL(download, location.origin) : null;
+    preview?.searchParams.delete('download');
     const b = button(
       '',
       () =>
@@ -266,7 +284,7 @@ export async function character({ id, query, signal }) {
           {
             title_zh: label,
             thumb_url: thumb,
-            original_url: run.download_urls?.[key]?.split('&download=')[0],
+            original_url: preview?.href,
           },
         ]),
       'grid-preview',

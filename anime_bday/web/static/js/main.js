@@ -68,7 +68,18 @@ window.addEventListener('session-expired', () => {
   if (store.role !== 'guest') {
     store.role = 'guest';
     store.user = null;
-    refresh();
+    store.authenticated = false;
+    accountButton.textContent = '登录';
+    document.querySelector('[data-page="admin"]').hidden = true;
+    const box = document.querySelector('dialog[open]');
+    if (box) {
+      const expiredPage = current;
+      expiredPage?.abort();
+      main.replaceChildren();
+      box.addEventListener('close', () => {
+        if (current === expiredPage) refresh();
+      }, { once: true });
+    } else refresh();
     notice('登录已过期，请重新登录');
   }
 });

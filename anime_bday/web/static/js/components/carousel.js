@@ -24,6 +24,7 @@ export function carousel(slides, signal) {
     timer,
     debounce;
   const status = el('span', 'sr-only');
+  status.setAttribute('role', 'status');
   status.setAttribute('aria-live', 'polite');
   const counter = el('span', 'mono');
   const dots = slides.map((_, i) => button('•', () => go(i), 'dot'));

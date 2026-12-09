@@ -12,8 +12,9 @@ elif command -v dnf >/dev/null 2>&1; then
   sudo dnf install -y google-noto-sans-cjk-ttc curl util-linux
 fi
 
-SWAP_BYTES="$(swapon --show=SIZE --bytes --noheadings | awk '{total += $1} END {printf "%.0f", total}')"
-if (( SWAP_BYTES < 2 * 1024 * 1024 * 1024 )); then
+if ! SWAP_BYTES="$(swapon --show=SIZE --bytes --noheadings 2>/dev/null | awk '{total += $1} END {printf "%.0f", total + 0}')"; then
+  echo "无法读取 Swap 容量，请在宿主机确认是否已配置至少 2 GiB。"
+elif (( SWAP_BYTES < 2 * 1024 * 1024 * 1024 )); then
   echo "当前 Swap 小于 2 GiB。1 核 2 GB VPS 请先在主机配置交换空间，再启动真实生图任务。"
   echo "用 swapon --show --bytes 核对容量，参考 README 的 1c2g 上线步骤。"
 fi
@@ -49,7 +50,7 @@ if [ ! -f .env ]; then
   install -m 600 .env.example .env
   echo "已生成 .env，请设置 ADMIN_USER / ADMIN_PASS；HTTPS 部署时设置 WEB_COOKIE_SECURE=true"
 fi
-chmod +x deploy/run_daily.sh
+chmod +x deploy/run_daily.sh deploy/backup_db.sh
 
 echo ""
 echo "✅ 环境初始化完成！接下来确认 ChatGPT 订阅账号登录（无需 API Key）："
