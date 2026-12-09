@@ -147,6 +147,15 @@ M1 合并后，可将后端核心拆为完全不重叠的两条轨道，由 **An
   - 游客访问 `public` 缩略图返回 `200`，访问 `members`/`hidden` 缩略图返回 `403`；
   - 普通用户提交整套生图申请 & 单图 Comment 重绘申请 → 管理员审批采纳 → 上传参考图重绘 → 申请单变为 `completed`。
 
+#### M3 编程接口契约（已落盘至 `gemini/v3-test` 的 TDD 端到端测试）
+
+`tests/test_web_api_e2e.py` 使用零额外依赖的标准库 ASGI 驱动（不依赖 `httpx`）直接测试 FastAPI 应用，请对齐以下应用工厂入口与响应字段约定（其余 REST 路径与状态码严格遵循 `docs/03`）：
+
+- `anime_bday.web.app.create_app(cfg: AppConfig | None = None, *, start_background: bool = False, clock_fn=None, notifier_fn=None, mock: bool = False) -> FastAPI`
+  - 在 `lifespan` 启动时执行 `db.initialize()` 与 `scheduler.startup_reconcile()`，并将 `db`、`scheduler`、`rebuilder` 挂到 `app.state`；`start_background=True` 时启动后台 worker/心跳线程，关闭时释放连接与线程。
+- 模块级默认导出 `anime_bday.web.app.app`（供 `uvicorn anime_bday.web.app:app --workers 1` 启动）。
+- 关键响应包裹键：`GET /api/requests/mine` 返回 `{"requests": [...]}`，`POST /api/requests/redraw` 返回 `{"request": {...}}`，`POST /api/admin/runs` 返回 `{"run_id": ..., "job_id": ...}`，`GET /api/admin/birthdays/{mmdd}/order` 返回 `{"characters": [...]}`，`GET /api/admin/users` 返回 `{"users": [...]}`，`POST /api/admin/users` 返回 `{"user": {...}}`，`POST /api/admin/subscribers` 返回 `{"subscriber": {...}}`。
+
 ---
 
 ### Milestone 4：原生 ES Modules 四页面前端 & 1c2g 部署调优

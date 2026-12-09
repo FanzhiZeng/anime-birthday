@@ -11,7 +11,7 @@
 - **纯 ChatGPT 订阅额度生图（零 API 费用）**：默认 `codex.image_mode: "subscription"`，执行 `codex exec` 时会自动屏蔽子进程中的 `OPENAI_API_KEY`，强制走 `~/.codex/auth.json` 的 ChatGPT 订阅 OAuth 会话与内置 `$imagegen` 生图能力。
 - **逐格生成 + 断点续跑（`per_panel` + 默认 `--resume`）**：先规划 `storyboard.json`，再逐张生成 `panel_01.png` ~ `panel_09.png`（带可配置冷却间隔 `panel_cooldown_seconds` 避免触发 Plus 滚动限流）；万一中途遇限流，再次运行自动跳过已生成的图片，不浪费订阅额度。
 - **分镜落盘与归档**：M2 从每次尝试的独立暂存目录校验 PNG，成功后更新 `panels/panel_XX.png`。重绘前一版保存在该套作品的 `previous/` 下。
-- **公网 Web 访问保护**：在 `.env` 中设置 `WEB_AUTH_USER` 和 `WEB_AUTH_PASS` 即可开启 HTTP Basic Auth，防止陌生人点击网页「手动生成」消耗你的订阅额度。
+- **Web 访问权限**：游客可预览当日公开缩略图；会员登录后可下载可见作品并提交生图申请；管理员审批、排期和管理用户。登录使用 HTTP-only 会话 Cookie。
 - **Linux 中文字体开箱即用**：一键脚本和 Dockerfile 自动安装 `fonts-noto-cjk`，海报版九宫格中文标题不乱码。
 
 ---
@@ -40,11 +40,13 @@ bash deploy/setup_linux.sh
   uv run anime-bday --check-auth
   ```
 
-### 3. 配置 Web 密码保护（公网部署推荐）
-编辑 `.env`（无需填 `OPENAI_API_KEY`）：
+### 3. 配置初始管理员
+
+首次初始化数据库前在 `.env` 设置管理员账号。本地 HTTP 使用以下 Cookie 设置；部署 HTTPS 时将 `WEB_COOKIE_SECURE` 改为 `true`。
 ```env
-WEB_AUTH_USER=admin
-WEB_AUTH_PASS=你的高强度密码
+ADMIN_USER=admin
+ADMIN_PASS=你的高强度密码
+WEB_COOKIE_SECURE=false
 # 可选：Pixiv 热门参考图凭证
 # PIXIV_REFRESH_TOKEN=
 ```
@@ -68,24 +70,20 @@ uv run anime-bday --mock --run-id RUN_ID --confirm-cover
 # 真实消耗 ChatGPT 订阅额度生成今日寿星 9 宫格
 ./deploy/run_daily.sh
 
-# 启动轻量 Web 画廊（浏览器访问 http://127.0.0.1:8787 ）
-uv run anime-bday-web --host 0.0.0.0 --port 8787
+# 启动单 worker FastAPI 服务，健康检查位于 /api/health
+uv run anime-bday-web --host 127.0.0.1 --port 8787
 ```
 
-M2 命令行输出作品目录和发布状态。正式运行使用 `data/anime_bday.db` 与 `data/runs/`，Mock 预览使用 `data/_mock/`。手动任务生成结束后等待成品审批。当前 Web 画廊读取旧版 manifest，SQLite 作品的 Web 审批与下载属于 M3。
+M3 服务直接读取 SQLite，由 `/api/home` 提供作品列表；四页面前端属于 M4。本地端到端预览使用 `uv run anime-bday-web --mock`，与 `anime-bday --mock` 共用隔离的 `data/_mock/`。正式数据保存在 `data/anime_bday.db` 和 `data/runs/`。接口见 [API 契约](docs/03_api_and_frontend_contract.md)。
 
-使用 M2 提前生成、到期发布和通知时，运行一个 `uv run anime-bday --scheduler` 常驻进程。已有 daily.timer 或 cron 定时生成的部署应先停用旧触发器。配置 `notify.site_url` 为收件人可访问的站点地址，SMTP 和 Webhook 凭证放入本地 `.env`。
+Web 服务内置生成队列、定时发布和通知心跳。已有独立 scheduler、daily.timer 或 cron 的部署应先停用旧触发器。配置 `notify.site_url` 为收件人可访问的站点地址，SMTP 和 Webhook 凭证放入本地 `.env`。
 
 ### 5. 启用 systemd 常驻 Web 画廊 + 每日定时生成
 将 `deploy/systemd/*.service` 中的 `ubuntu` 和 `/opt/anime-birthday-pipeline` 替换为你云服务器的实际用户名和目录，然后：
 ```bash
 sudo cp deploy/systemd/anime-bday-web.service /etc/systemd/system/
-sudo cp deploy/systemd/anime-bday-daily.service /etc/systemd/system/
-sudo cp deploy/systemd/anime-bday-daily.timer /etc/systemd/system/
-
 sudo systemctl daemon-reload
-sudo systemctl enable --now anime-bday-web.service anime-bday-daily.timer
-systemctl list-timers anime-bday-daily.timer
+sudo systemctl enable --now anime-bday-web.service
 ```
 配合 `deploy/Caddyfile.example`（或 Nginx）反向代理 `127.0.0.1:8787`，即可通过 HTTPS 域名访问和下载每日生贺九宫格。
 
@@ -94,8 +92,6 @@ systemctl list-timers anime-bday-daily.timer
 ## Docker 部署（可选）
 ```bash
 docker compose up -d --build
-# 宿主机 crontab 每日 08:00 触发容器内生成：
-# 0 8 * * * docker exec anime-bday-web uv run anime-bday >> /opt/anime-birthday/logs/cron.log 2>&1
 ```
 
 ---

@@ -30,9 +30,13 @@ def child(root, relative):
 
 
 def run_directory(db, run_id):
-    if not run_id or Path(run_id).name != run_id:
+    if not run_id or Path(run_id).name != run_id or "\\" in run_id:
         raise ValueError("Invalid run id")
-    return child(db.cfg.data_path / "runs", run_id)
+    parent = (db.cfg.data_path / "runs").resolve()
+    path = child(parent, run_id)
+    if path != parent / run_id:
+        raise ValueError("Invalid run directory")
+    return path
 
 
 def timestamp(db):

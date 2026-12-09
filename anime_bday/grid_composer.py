@@ -272,7 +272,11 @@ def invalidate_scopes(conn, run_id, scopes):
     conn.execute("UPDATE runs SET " + ", ".join(["artifacts_dirty=1", *columns]) + " WHERE id=?", (run_id,))
 
 
-def set_panel_visibility(db, run_id, panel_index, visibility):
+class VisibilityRebuildError(RuntimeError):
+    """The visibility change committed; its replacement artifacts are pending."""
+
+
+def set_panel_visibility(db, run_id, panel_index, visibility, *, rebuilder=None):
     """Apply the access decision immediately, then rebuild outside the transaction."""
     audiences = {"public": {"public", "members"}, "members": {"members"}, "hidden": set()}
     if visibility not in audiences:
@@ -288,7 +292,15 @@ def set_panel_visibility(db, run_id, panel_index, visibility):
                      (visibility if run["published"] else "hidden", visibility, timestamp(db), row["id"]))
         if not run["published"] and row["scheduled_visibility"] != visibility:
             conn.execute("UPDATE runs SET publish_approved_at=NULL,publish_approved_by=NULL WHERE id=?", (run_id,))
-    return ArtifactRebuilder(db).rebuild_run(run_id)
+    if rebuilder is None:
+        rebuilder = ArtifactRebuilder(db)
+    try:
+        result = rebuilder.rebuild_run(run_id)
+    except Exception as exc:
+        raise VisibilityRebuildError("Artifact rebuild failed after visibility commit") from exc
+    if result.get("artifacts_dirty"):
+        raise VisibilityRebuildError("Artifact inputs changed during visibility rebuild")
+    return result
 
 
 def _artifact_inputs(db, conn, run_id):
