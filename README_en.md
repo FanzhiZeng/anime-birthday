@@ -1,8 +1,22 @@
+<div align="center">
+
 # Anime Birthday Gallery
 
-[简体中文](README.md) | **English**
+A lightweight, self-hosted automated birthday illustration pipeline and web gallery for female anime characters
 
-A lightweight, self-hosted **automated birthday illustration pipeline and web gallery for female anime characters**.
+<p>
+  <a href="./README.md">简体中文</a> ·
+  <strong>English</strong>
+</p>
+
+<p>
+  <img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+" />
+  <img src="https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
+  <img src="https://img.shields.io/badge/SQLite-WAL-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite WAL" />
+  <img src="https://img.shields.io/badge/Codex_CLI-Subscription-111111?style=flat-square" alt="Codex CLI Subscription" />
+</p>
+
+</div>
 
 Each day, the system picks birthday characters from a local 366-day character library, gathers reference artwork, and uses **Codex CLI (ChatGPT Plus / Pro subscription with built-in `$imagegen` — no `OPENAI_API_KEY` required)** to plan and illustrate a full-day birthday series plus a cover image. It automatically composes clean and poster collections, packages downloadable ZIP bundles, and serves a role-isolated lightweight web gallery, admin dashboard, and scheduled email / webhook birthday notifications.
 
