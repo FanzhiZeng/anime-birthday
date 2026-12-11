@@ -1,5 +1,7 @@
 # Anime Birthday Gallery · 二次元生贺画册
 
+**简体中文** | [English](README.en.md)
+
 一套轻量级、可自托管的**二次元女性角色生贺插画自动生成与画册系统**。
 
 系统每日从本地 366 天角色库挑选寿星，自动采集参考图，依托 **Codex CLI（ChatGPT Plus / Pro 订阅内置 `$imagegen`，无需 `OPENAI_API_KEY`）** 规划并绘制覆盖全天时刻的系列生贺插画与封面，自动合成纯净版 / 海报版合集并打包下载，同时提供带权限隔离的轻量 Web 画册、管理后台与邮件 / Webhook 生日推送。
